@@ -16,6 +16,7 @@ use crate::json::Json;
 use crate::read_result::{self, Args};
 use crate::stats::Event;
 use crate::store::Store;
+use crate::table::cut;
 use crate::tokens;
 
 const READER: &str = "read_result";
@@ -26,6 +27,8 @@ const READER_ALT: &str = "resultlens_read_result";
 const TEXT_FACTOR: f64 = 2.5;
 /// A digest larger than this share of the original is not worth an extra call.
 const MAX_RATIO: f64 = 0.6;
+/// Text next to a structured value stays if it has at most this many tokens.
+const SIDE_TEXT: usize = 300;
 
 #[derive(Deserialize)]
 struct Envelope<'a> {
@@ -262,7 +265,7 @@ impl Filter {
                 blocks.extend(old.iter().filter(|b| !is_copy(b, &sc)).cloned());
             }
             for b in &mut blocks[1..] {
-                self.condense_block(b, tool);
+                self.shelve(b, tool);
             }
             result.remove("structuredContent");
             match result.get_mut("content") {
@@ -289,6 +292,25 @@ impl Filter {
             *t = Json::Str(new);
         }
         true
+    }
+
+    /// Replaces a long text that comes with a structured value by a note. It is most likely the
+    /// same content in another format, and could cost more than the digest saves.
+    fn shelve(&mut self, block: &mut Json, tool: &str) {
+        let Some(text) = block_text(block).filter(|t| tokens::exceeds(t, SIDE_TEXT)) else { return };
+        let (id, total) = (self.store.next_id(), tokens::count(text));
+        let note = format!(
+            "[resultlens] The server also sent this as text (~{} tokens), starting with {:?}. \
+             Full copy: id \"{id}\", to be read with {}.",
+            tokens::human(total),
+            cut(text.trim_start(), 80),
+            self.reader
+        );
+        let value = Json::parse(text).filter(|v| !v.is_scalar()).unwrap_or_else(|| Json::str(text));
+        self.store.insert(tool, value, text.len(), total);
+        if let Some(t) = block.get_mut("text") {
+            *t = Json::Str(note);
+        }
     }
 
     /// Shorter text for `text`, or `None` if it should stay as it is.
@@ -563,6 +585,23 @@ mod tests {
         assert!(!blocked(&mut f, "\n") && calls(&mut f, "get"));
         let mut open = filter(100);
         assert!(!blocked(&mut open, lines[0]), "without a policy, batches pass");
+    }
+
+    #[test]
+    fn long_text_next_to_a_structured_value_is_only_mentioned() {
+        let mut f = filter(100);
+        let items: Vec<String> = (0..60).map(|i| format!("Entry {i} says hello to everyone")).collect();
+        let sc = format!(r#"{{"items":{}}}"#, rows(300, ""));
+        let texts = [items.join(", "), "Page 1 of 3".to_owned()].map(|t| text_block(t).to_text()).join(",");
+        let out = call(&mut f, "t", &format!(r#"{{"content":[{texts}],"structuredContent":{sc}}}"#)).unwrap();
+        assert!(out.contains("also sent this as text") && out.contains("Entry 0 says"), "{out}");
+        assert!(!out.contains("Entry 9 says") && out.contains("Page 1 of 3"), "{out}");
+        let id = out.split("Full copy: id \\\"").nth(2).unwrap().split('\\').next().unwrap();
+        let read = format!(
+            r#"{{"id":9,"method":"tools/call","params":{{"name":"read_result","arguments":{{"id":"{id}"}}}}}}"#
+        );
+        let FromClient::Reply(full) = f.from_client(read.as_bytes()) else { panic!() };
+        assert!(full.contains("Entry 9 says") && full.contains("Entry 59 says"), "{full}");
     }
 
     #[test]
