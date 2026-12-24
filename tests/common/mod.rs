@@ -130,3 +130,58 @@ pub fn text(result: &Value) -> &str {
 pub fn id_in(digest: &str) -> String {
     digest.split("id \"").nth(1).unwrap().split('"').next().unwrap().to_owned()
 }
+
+/// Stops the server at the end of the test.
+pub struct Server {
+    pub child: Child,
+    log: BufReader<ChildStdout>,
+    pub port: String,
+}
+
+impl Server {
+    pub fn start(token: Option<&str>) -> Server {
+        let mut cmd = Command::new(fake());
+        cmd.arg("--http").stdout(Stdio::piped());
+        if let Some(t) = token {
+            cmd.env("FAKE_TOKEN", t);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let log = BufReader::new(child.stdout.take().unwrap());
+        let mut server = Server { child, log, port: String::new() };
+        server.port = server.event();
+        server
+    }
+
+    pub fn event(&mut self) -> String {
+        let mut line = String::new();
+        self.log.read_line(&mut line).unwrap();
+        line.trim().to_owned()
+    }
+
+    /// Reads events up to this one; the test hangs if it never comes.
+    pub fn expect(&mut self, event: &str) {
+        while self.event() != event {}
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.port)
+    }
+
+    pub fn command(&self, args: &[&str]) -> Command {
+        let dir = TempDir::nowhere();
+        let mut cmd = dir.proxy(&["wrap", "--name", "fake", "--no-stats", "--url"]);
+        cmd.arg(self.url()).args(args).env("NO_PROXY", "127.0.0.1");
+        cmd
+    }
+
+    pub fn session(&self, version: &'static str) -> Session {
+        Session::start(self.command(&[]), version)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

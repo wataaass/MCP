@@ -2,6 +2,7 @@
 //!
 //! `proxy::filter` holds the protocol logic and does no I/O; `proxy::wrap` is the stdio front end.
 
+pub mod clients;
 pub mod config;
 pub mod digest;
 pub mod json;

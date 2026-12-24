@@ -81,6 +81,41 @@ impl Json {
         out
     }
 
+    /// Laid out over several lines, for files that people read.
+    pub fn to_pretty(&self, indent: &str) -> String {
+        fn write(v: &Json, indent: &str, line: &str, out: &mut String) {
+            let inner = format!("{line}{indent}");
+            let item = |out: &mut String, i: usize| {
+                out.push_str(if i == 0 { "\n" } else { ",\n" });
+                out.push_str(&inner);
+            };
+            match v {
+                Json::Arr(a) if !a.is_empty() => {
+                    out.push('[');
+                    for (i, v) in a.iter().enumerate() {
+                        item(out, i);
+                        write(v, indent, &inner, out);
+                    }
+                    let _ = write!(out, "\n{line}]");
+                }
+                Json::Obj(m) if !m.is_empty() => {
+                    out.push('{');
+                    for (i, (k, v)) in m.iter().enumerate() {
+                        item(out, i);
+                        write_str(k, out);
+                        out.push_str(": ");
+                        write(v, indent, &inner, out);
+                    }
+                    let _ = write!(out, "\n{line}}}");
+                }
+                _ => v.write(out),
+            }
+        }
+        let mut out = String::new();
+        write(self, indent, "", &mut out);
+        out
+    }
+
     pub fn write(&self, out: &mut String) {
         match self {
             Json::Null => out.push_str("null"),

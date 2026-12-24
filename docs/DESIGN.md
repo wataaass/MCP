@@ -6,7 +6,7 @@ MCP サーバーの巨大なレスポンスを手元で圧縮し、AI が必要�
 
 ## 1. 狙う範囲
 
-ツール定義の節約だけでは差が出ない。Claude Code はツール検索が標準で有効で、出力も 25,000 トークンか 50,000 文字を超えるとファイルに退避する（[公式ドキュメント](https://code.claude.com/docs/en/mcp)）。Cursor も似た仕組みを持つ（[公式ブログ](https://cursor.com/blog/dynamic-context-discovery)）。
+ツール定義の節約だけでは差が出ない。Claude Code はツール検索が標準で有効で、出力も 25,000 トークンか 50,000 文字を超えるとファイルに退避する（[公式ドキュメント](https://code.claude.com/docs/en/mcp)）。Grok Build（2026年11月に Cursor から改名）も似た仕組みを持つ（[公式ブログ](https://cursor.com/blog/dynamic-context-discovery)）。
 
 効くのは次の2つ。
 
@@ -200,11 +200,17 @@ resultlens stats
 
 `import` は、`npx -y server-x` を `resultlens wrap --name x -- npx -y server-x` に変えるだけにする。`env` はそのまま残し、秘密の値を自前の設定に写さない。HTTP のヘッダーはコマンド引数に書かず、環境変数で渡す（プロセス一覧から見えるため）。
 
-- 最初の版の対応先: Claude Code、Claude Desktop、Cursor。次に VS Code と Codex
-- `~/.claude.json` はアカウント情報なども含むので直接編集せず、`claude mcp` コマンドを使う
+- 最初の版の対応先: Claude Code、Claude Desktop、Grok Build（旧 Cursor）。次に VS Code と Codex
+- 書き込むコマンドは絶対パスにする。デスクトップから起動したクライアントは、ターミナルの PATH を知らないことがあるため
+- `~/.claude.json` はアカウント情報なども含むので直接編集せず、`claude mcp` コマンドを使う。上書きの命令がないので、消してから足す。失敗したら元に戻し、途中で止まっても失わないよう、終わるまで元の内容を手元に残す
+- `claude mcp` が黙って落とす項目（`cwd` など）があるエントリーは、取り込まない
 - OAuth が必要なサーバーは取り込まず、理由を表示する。`claude mcp remove` は保存済みの認証情報も消すため
-- URL の中に鍵があるサーバーは、そのままだと引数に出る。URL を環境変数で渡す方法を M5 で足す
-- 適用後に設定が変わっていたら、`undo` は上書きせずに止まる
+- リモートのサーバーは、取り込む前に一度だけ接続し、ログインが要るかどうかを確かめる
+- URL の中に鍵がありそうなら、URL も環境変数で渡す（`--url-env`）
+- `undo` は、包んだエントリーだけを逆に変換する。元の値はエントリーの中に全部あるので、別の記録は要らず、取り込んだ後の変更も消えない。ほかに変更がなければ、バックアップから1バイトも違わない形に戻す
+- コメント付きの JSON は、コメントが消えるので触らない
+
+配布は `cargo-dist` で行う。版のタグを push すると、`.github/workflows/release.yml` が5つの環境向けの実行ファイルと、インストール用のスクリプトを作って公開する。PR では作るだけで、公開しない。Linux 版は、どの配布版でも動くように musl で静的リンクする。
 
 ポリシーは一覧と実行の両方で効かせる。
 
@@ -258,7 +264,7 @@ README の先頭には、2番目の条件と比べた数字を載せる。1番�
 | M1 ✓ | `wrap` の素通し（stdio）。CI は3つの OS | 3つの版で直結と一致。終了時に子プロセスが残らない |
 | M2 ✓ | 要約、キャッシュ、`read_result` | 段1・2のベンチマークが CI で動く |
 | M3 ✓ | ポリシー、`stats` | 禁止ツールが一覧にも実行にも出ない |
-| M4 | HTTP 接続（ヘッダー認証） | GitHub のリモート版で動く |
+| M4 ✓ | HTTP 接続（ヘッダー認証） | GitHub のリモート版で動く |
 | M5 | `import` / `undo`、バイナリ配布 | 3クライアントで往復して元に戻る。**v0.1 公開** |
 | M6 | `bundle` と検索 | **v0.2 公開**。段3の結果を README に載せる |
 
@@ -267,8 +273,7 @@ README の先頭には、2番目の条件と比べた数字を載せる。1番�
 ```text
 src/
   main.rs          CLI の入口
-  cli/             import, undo, stats
-  clients/         claude_code.rs, claude_desktop.rs, cursor.rs
+  clients/         import と undo。entry.rs（変換）、file.rs、claude_code.rs
   proxy/
     filter.rs      メッセージの書き換え（入出力なし）
     wrap.rs        stdio の行をそのまま流す
@@ -299,4 +304,12 @@ bench/             fixtures/, scenarios/, agent/
 
 ## 9. 承認待ちの項目
 
-1. ライセンスを MIT と Apache-2.0 の両方にする（Rust の慣例）
+なし。
+
+## 10. v0.1 を公開する前にすること
+
+- リポジトリ名を `resultlens` に変え、既定ブランチを `main` にする（本人が GitHub の設定で行う）
+- GitHub のリモート版に、本物のトークンでつなぐ
+- `import` と `undo` を、手元の Claude Code、Claude Desktop、Grok Build で試す
+- 実行ファイルに含まれる crate のライセンス表記を添える
+- 版を `0.1.0` にして、タグを打つ（本人の指示があるまで打たない）

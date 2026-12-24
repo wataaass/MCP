@@ -4,8 +4,9 @@ version = "0.1.0-dev"
 edition = "2024"
 rust-version = "1.88"
 description = "Local MCP proxy that condenses large tool results and lets the model read back only the parts it needs"
-repository = "https://github.com/wataaass/MCP"
-publish = false
+repository = "https://github.com/wataaass/resultlens"
+license = "MIT OR Apache-2.0"
+publish = false # not on crates.io
 
 [dependencies]
 anyhow = "1"
@@ -30,3 +31,10 @@ panic = "abort"
 # The tokenizer is very slow without optimization.
 [profile.dev.package."*"]
 opt-level = 2
+
+[package.metadata.dist]
+dist = true # despite `publish = false`
+
+# Used for releases.
+[profile.dist]
+inherits = "release"

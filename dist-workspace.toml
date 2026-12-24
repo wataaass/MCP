@@ -1,0 +1,21 @@
+[workspace]
+members = ["cargo:."]
+
+# Releases are made by .github/workflows/release.yml when a version tag is pushed.
+# After a change here, run `dist generate`.
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+hosting = "github"
+installers = ["shell", "powershell"]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
+]
+install-path = "CARGO_HOME"
+install-updater = false
+# Also builds everything for pull requests, without releasing it.
+pr-run-mode = "upload"
