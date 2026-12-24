@@ -53,12 +53,14 @@ pub async fn run(request: &Request) -> Result<bool> {
     let mut found = 0;
     let mut changed = 0;
     for (title, place, servers) in places {
+        let wanted = |(name, _): &&(String, Json)| request.names.is_empty() || request.names.contains(name);
+        let servers: Vec<_> = servers.iter().filter(wanted).collect();
+        if servers.is_empty() {
+            continue;
+        }
         println!("{title}");
         let mut changes = Vec::new();
-        for (name, entry) in &servers {
-            if !request.names.is_empty() && !request.names.contains(name) {
-                continue;
-            }
+        for (name, entry) in servers {
             found += 1;
             let result = match (&place, request.undo) {
                 (_, true) => match entry::unwrap(entry) {
