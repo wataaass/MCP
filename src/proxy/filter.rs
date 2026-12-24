@@ -1,17 +1,20 @@
 //! Decides, message by message, what passes through untouched and what is rewritten.
 //!
-//! Client and server negotiate with each other directly; only three things are changed:
-//! `tools/list` results gain `read_result`, calls to `read_result` are answered here, and
-//! oversized `tools/call` results are condensed. Everything else keeps its exact bytes.
+//! Client and server negotiate with each other directly; only four things are changed:
+//! `tools/list` results gain `read_result`, calls to `read_result` are answered here,
+//! oversized `tools/call` results are condensed, and tools the policy blocks can neither be
+//! seen nor called. Everything else keeps its exact bytes.
 
 use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::config::Config;
 use crate::digest::{self, Hint, digest};
 use crate::json::Json;
 use crate::read_result::{self, Args};
+use crate::stats::Event;
 use crate::store::Store;
 use crate::tokens;
 
@@ -19,7 +22,6 @@ const READER: &str = "read_result";
 /// Used instead if the server already has a tool called `read_result`.
 const READER_ALT: &str = "resultlens_read_result";
 
-pub const DEFAULT_THRESHOLD: usize = 4000;
 /// Documents are often needed whole, so they are left alone up to this many times the threshold.
 const TEXT_FACTOR: f64 = 2.5;
 /// A digest larger than this share of the original is not worth an extra call.
@@ -46,37 +48,87 @@ pub enum FromClient {
     Forward,
     /// Send this line back to the client; the server never sees the request.
     Reply(String),
+    /// Send nothing to anyone.
+    Drop,
 }
 
 pub struct Filter {
-    threshold: usize,
+    name: String,
+    config: Config,
     store: Store,
     pending: HashMap<String, Pending>,
     reader: &'static str,
+    /// Tools the client was shown in the current listing.
     listed: usize,
+    /// Every tool the server has listed, and whether it is marked read-only.
+    known: HashMap<String, bool>,
+    events: Vec<Event>,
+    warnings: Vec<String>,
+    /// Warnings given so far, so that each is shown once.
+    warned: Vec<String>,
 }
 
 impl Filter {
-    pub fn new(name: &str, threshold: usize) -> Filter {
-        Filter { threshold, store: Store::new(name), pending: HashMap::new(), reader: READER, listed: 0 }
+    pub fn new(name: &str, config: Config) -> Filter {
+        Filter {
+            name: name.to_owned(),
+            config,
+            store: Store::new(name),
+            pending: HashMap::new(),
+            reader: READER,
+            listed: 0,
+            known: HashMap::new(),
+            events: Vec::new(),
+            warnings: Vec::new(),
+            warned: Vec::new(),
+        }
     }
 
-    pub fn from_client(&mut self, line: &str) -> FromClient {
-        // Batches and malformed lines are none of our business: the server answers them.
-        let Ok(msg) = serde_json::from_str::<Envelope>(line) else { return FromClient::Forward };
+    /// What happened since the last call, for statistics.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Messages for the person who set this up.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    pub fn from_client(&mut self, line: &[u8]) -> FromClient {
+        let msg = std::str::from_utf8(line).ok().and_then(|l| serde_json::from_str::<Envelope>(l).ok());
+        let Some(msg) = msg else {
+            // Batches and malformed lines are for the server to answer, unless they could
+            // carry a call past the policy.
+            if self.config.policy.is_active() && !line.trim_ascii().is_empty() {
+                return FromClient::Reply(REFUSED.to_owned());
+            }
+            return FromClient::Forward;
+        };
         let params = || msg.params.and_then(|p| Json::parse(p.get()));
         match (msg.method.as_deref(), msg.id) {
             (Some("tools/list"), Some(id)) => {
                 let first_page = params().is_none_or(|p| p.get("cursor").is_none_or(Json::is_blank));
                 self.pending.insert(id.get().to_owned(), Pending::List { first_page });
             }
-            (Some("tools/call"), Some(id)) => {
+            (Some("tools/call"), id) => {
                 let params = params().unwrap_or(Json::Null);
-                let tool = params.get("name").and_then(Json::as_str).unwrap_or_default();
+                let tool = params.get("name").and_then(Json::as_str).unwrap_or_default().to_owned();
                 if tool == self.reader {
-                    return FromClient::Reply(self.read(id.get(), &params));
+                    return id.map_or(FromClient::Drop, |id| FromClient::Reply(self.read(id.get(), &params)));
                 }
-                self.pending.insert(id.get().to_owned(), Pending::Call { tool: tool.to_owned() });
+                if let Err(why) = self.allowed(&tool, &params) {
+                    self.event(|| Event::Blocked { tool: tool.clone() });
+                    let text = format!(
+                        "resultlens blocked {tool:?}: {why}. This is a setting of the user; \
+                         do not try to work around it."
+                    );
+                    return id.map_or(FromClient::Drop, |id| {
+                        FromClient::Reply(response(id.get(), &tool_result(&params, Err(text))))
+                    });
+                }
+                if let Some(id) = id {
+                    self.pending.insert(id.get().to_owned(), Pending::Call { tool });
+                }
             }
             (Some("notifications/cancelled"), _) => {
                 if let Some(id) = params().as_ref().and_then(|p| p.get("requestId")) {
@@ -86,6 +138,27 @@ impl Filter {
             _ => {}
         }
         FromClient::Forward
+    }
+
+    fn allowed(&self, tool: &str, params: &Json) -> Result<(), String> {
+        if !self.config.policy.is_active() {
+            return Ok(());
+        }
+        // With a repeated key, the server might read a different name than we do.
+        let names = match params {
+            Json::Obj(m) => m.iter().filter(|(k, _)| k == "name").count(),
+            _ => 0,
+        };
+        if names != 1 {
+            return Err("the call does not name exactly one tool".into());
+        }
+        self.config.policy.check(&self.name, tool, self.known.get(tool).copied())
+    }
+
+    fn event(&mut self, event: impl FnOnce() -> Event) {
+        if self.config.stats {
+            self.events.push(event());
+        }
     }
 
     /// Returns the replacement for a line from the server, or `None` to pass it on as it is.
@@ -102,7 +175,7 @@ impl Filter {
         let mut result = Json::parse(msg.result?.get())?;
         match pending {
             Pending::List { first_page } => self.edit_list(&mut result, first_page)?,
-            Pending::Call { tool } => self.edit_call(&mut result, &tool)?,
+            Pending::Call { tool } => self.finish_call(&mut result, &tool)?,
         }
         Some(response(id, &result))
     }
@@ -114,25 +187,71 @@ impl Filter {
             self.listed = 0;
             self.reader = READER;
         }
-        self.listed += tools.len();
-        for t in tools.iter_mut() {
-            if t.get("name").and_then(Json::as_str) == Some(READER) {
+        tools.retain_mut(|t| {
+            let Some(name) = t.get("name").and_then(Json::as_str).map(str::to_owned) else { return true };
+            let hint = t.get("annotations").and_then(|a| a.get("readOnlyHint"));
+            let read_only = hint == Some(&Json::Bool(true));
+            self.known.insert(name.clone(), read_only);
+            if name == READER {
                 self.reader = READER_ALT;
             }
-            // Servers must return data that fits `outputSchema`, and a digest does not.
-            t.remove("outputSchema");
-        }
+            if self.config.compresses(&self.name, &name) {
+                // Servers must return data that fits `outputSchema`, and a digest does not.
+                t.remove("outputSchema");
+            }
+            self.config.policy.check(&self.name, &name, Some(read_only)).is_ok()
+        });
+        self.listed += tools.len();
         if last_page && self.listed > 0 {
             tools.push(read_result::definition(self.reader));
+        }
+        if last_page {
+            self.warn_unused_rules();
         }
         Some(())
     }
 
-    fn edit_call(&mut self, result: &mut Json, tool: &str) -> Option<()> {
+    /// A rule that matches nothing is probably misspelled.
+    fn warn_unused_rules(&mut self) {
+        let policy = &self.config.policy;
+        for p in policy.deny.iter().chain(&policy.allow) {
+            if p.is_for(&self.name) && !self.known.keys().any(|t| p.matches(&self.name, t)) {
+                let text = format!("the policy rule {:?} matches no tool of {:?}", p.as_str(), self.name);
+                if !self.warned.contains(&text) {
+                    self.warned.push(text.clone());
+                    self.warnings.push(text);
+                }
+            }
+        }
+    }
+
+    fn finish_call(&mut self, result: &mut Json, tool: &str) -> Option<()> {
         let complete = result.get("resultType").is_none_or(|t| t.as_str() == Some("complete"));
-        if !complete || result.get("isError") == Some(&Json::Bool(true)) {
+        if !complete {
             return None;
         }
+        let before = if self.config.stats { visible_text(result) } else { String::new() };
+        let failed = result.get("isError") == Some(&Json::Bool(true));
+        let edited = if failed || !self.config.compresses(&self.name, tool) {
+            None
+        } else {
+            self.edit_call(result, tool)
+        };
+        self.event(|| {
+            let tool = tool.to_owned();
+            match edited {
+                None => Event::Unchanged { tool, text: before },
+                Some(()) => Event::Condensed {
+                    tool,
+                    original: tokens::count(&before),
+                    sent: tokens::count(&visible_text(result)),
+                },
+            }
+        });
+        edited
+    }
+
+    fn edit_call(&mut self, result: &mut Json, tool: &str) -> Option<()> {
         // Clients such as Claude Code show the model `structuredContent` and ignore the text
         // when both are present, so the structured value decides.
         if let Some(sc) = result.get("structuredContent").filter(|v| **v != Json::Null) {
@@ -174,13 +293,14 @@ impl Filter {
 
     /// Shorter text for `text`, or `None` if it should stay as it is.
     fn condense(&mut self, text: &str, tool: &str) -> Option<String> {
-        if !tokens::exceeds(text, self.threshold) || !self.store.should_condense(tool) {
+        let threshold = self.config.threshold_tokens;
+        if !tokens::exceeds(text, threshold) || !self.store.should_condense(tool) {
             return None;
         }
         let parsed = Json::parse(text).filter(|v| !v.is_scalar());
         let compact = parsed.as_ref().map(Json::to_text);
         let is_text = parsed.as_ref().is_none_or(|v| digest::dominant_text(v).is_some());
-        let limit = if is_text { (self.threshold as f64 * TEXT_FACTOR) as usize } else { self.threshold };
+        let limit = if is_text { (threshold as f64 * TEXT_FACTOR) as usize } else { threshold };
 
         // Dropping indentation alone may be enough, and loses nothing.
         let shorter = compact.filter(|c| c.len() < text.len());
@@ -210,21 +330,43 @@ impl Filter {
                 )
             })?;
             let text = read_result::read(&root, &args, &Hint { reader: self.reader, id: &args.id }, already)?;
-            self.store.record_read(&args.id, tokens::count(&text));
+            let sent = tokens::count(&text);
+            if let Some(tool) = self.store.record_read(&args.id, sent) {
+                self.event(|| Event::Read { tool, sent });
+            }
             Ok(text)
         });
-        let failed = answer.is_err();
-        let mut result = Vec::new();
-        // Protocol 2026-07-28 puts its version in every request and requires `resultType`.
-        let version = "io.modelcontextprotocol/protocolVersion";
-        if params.get("_meta").is_some_and(|m| m.get(version).is_some()) {
-            result.push(("resultType".to_owned(), Json::str("complete")));
-        }
-        result.push(("content".into(), Json::Arr(vec![text_block(answer.unwrap_or_else(|e| e))])));
-        if failed {
-            result.push(("isError".into(), Json::Bool(true)));
-        }
-        response(request_id, &Json::Obj(result))
+        response(request_id, &tool_result(params, answer))
+    }
+}
+
+/// Answer to batches and unreadable lines while a policy is active.
+const REFUSED: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"resultlens refuses batches and malformed messages while a policy is active"}}"#;
+
+/// A result made here rather than by the server.
+fn tool_result(params: &Json, answer: Result<String, String>) -> Json {
+    let failed = answer.is_err();
+    let mut result = Vec::new();
+    // Protocol 2026-07-28 puts its version in every request and requires `resultType`.
+    let version = "io.modelcontextprotocol/protocolVersion";
+    if params.get("_meta").is_some_and(|m| m.get(version).is_some()) {
+        result.push(("resultType".to_owned(), Json::str("complete")));
+    }
+    result.push(("content".into(), Json::Arr(vec![text_block(answer.unwrap_or_else(|e| e))])));
+    if failed {
+        result.push(("isError".into(), Json::Bool(true)));
+    }
+    Json::Obj(result)
+}
+
+/// What a model gets to read: the structured value if there is one, otherwise the text blocks.
+fn visible_text(result: &Json) -> String {
+    if let Some(sc) = result.get("structuredContent").filter(|v| **v != Json::Null) {
+        return sc.to_text();
+    }
+    match result.get("content") {
+        Some(Json::Arr(blocks)) => blocks.iter().filter_map(block_text).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
     }
 }
 
@@ -255,10 +397,18 @@ mod tests {
 
     const LIST: &str = r#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#;
 
+    fn filter(threshold: usize) -> Filter {
+        with(&format!("threshold_tokens = {threshold}"))
+    }
+
+    fn with(config: &str) -> Filter {
+        Filter::new("x", Config::parse(config).unwrap())
+    }
+
     fn call(f: &mut Filter, tool: &str, result: &str) -> Option<String> {
         let req =
             format!(r#"{{"id":7,"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#);
-        assert!(matches!(f.from_client(&req), FromClient::Forward));
+        assert!(matches!(f.from_client(req.as_bytes()), FromClient::Forward));
         f.from_server(&format!(r#"{{"id":7,"result":{result}}}"#))
     }
 
@@ -273,8 +423,8 @@ mod tests {
 
     #[test]
     fn steps_aside_when_the_server_has_the_same_tool_name() {
-        let mut f = Filter::new("x", 100);
-        assert!(matches!(f.from_client(LIST), FromClient::Forward));
+        let mut f = filter(100);
+        assert!(matches!(f.from_client(LIST.as_bytes()), FromClient::Forward));
         let out = f.from_server(r#"{"id":"a","result":{"tools":[{"name":"read_result"}]}}"#).unwrap();
         assert!(out.contains(r#""name":"resultlens_read_result""#), "{out}");
         assert!(call(&mut f, "read_result", &block("hi")).is_none(), "the server's own tool still works");
@@ -284,19 +434,19 @@ mod tests {
 
     #[test]
     fn leaves_servers_without_tools_alone() {
-        let mut f = Filter::new("x", 100);
-        assert!(matches!(f.from_client(LIST), FromClient::Forward));
+        let mut f = filter(100);
+        assert!(matches!(f.from_client(LIST.as_bytes()), FromClient::Forward));
         assert_eq!(
             f.from_server(r#"{"id":"a","result":{"tools":[]}}"#).unwrap(),
             r#"{"jsonrpc":"2.0","id":"a","result":{"tools":[]}}"#
         );
-        assert!(matches!(f.from_client(LIST), FromClient::Forward));
+        assert!(matches!(f.from_client(LIST.as_bytes()), FromClient::Forward));
         assert!(f.from_server(r#"{"id":"a","error":{"code":-32601,"message":"no"}}"#).is_none());
     }
 
     #[test]
     fn dropping_indentation_can_be_enough() {
-        let mut f = Filter::new("x", 1000);
+        let mut f = filter(1000);
         let pretty = rows(40, "\n                    \t \t \t ");
         assert!(tokens::count(&pretty) > 1000 && tokens::count(&rows(40, "")) < 1000);
         let out = call(&mut f, "t", &block(&pretty)).unwrap();
@@ -305,7 +455,7 @@ mod tests {
 
     #[test]
     fn plain_text_gets_a_higher_limit() {
-        let mut f = Filter::new("x", 1000);
+        let mut f = filter(1000);
         let text = |n: usize| (0..n).map(|i| format!("line number {i}\n")).collect::<String>();
         assert!(call(&mut f, "t", &block(&text(400))).is_none());
         assert!(call(&mut f, "t", &block(&text(4000))).unwrap().contains("text, 4000 lines"));
@@ -313,7 +463,7 @@ mod tests {
 
     #[test]
     fn stops_condensing_a_tool_that_is_always_read_in_full() {
-        let mut f = Filter::new("x", 1000);
+        let mut f = filter(1000);
         let data = block(&rows(300, ""));
         for _ in 0..2 {
             let out = call(&mut f, "t", &data).unwrap();
@@ -322,7 +472,9 @@ mod tests {
                 let req = format!(
                     r#"{{"id":8,"method":"tools/call","params":{{"name":"read_result","arguments":{{"id":"{id}","offset":{offset}}}}}}}"#
                 );
-                assert!(matches!(f.from_client(&req), FromClient::Reply(r) if !r.contains("isError")));
+                assert!(
+                    matches!(f.from_client(req.as_bytes()), FromClient::Reply(r) if !r.contains("isError"))
+                );
             }
         }
         assert!(call(&mut f, "t", &data).is_none());
@@ -331,13 +483,107 @@ mod tests {
 
     #[test]
     fn ignores_noise_and_forgets_cancelled_calls() {
-        let mut f = Filter::new("x", 100);
+        let mut f = filter(100);
         for line in ["", "not json", "[]", r#"[{"id":1,"method":"tools/call"}]"#, r#"{"id":1}"#] {
-            assert!(matches!(f.from_client(line), FromClient::Forward));
+            assert!(matches!(f.from_client(line.as_bytes()), FromClient::Forward));
             assert!(f.from_server(line).is_none());
         }
-        let _ = f.from_client(r#"{"id":7,"method":"tools/call","params":{"name":"t"}}"#);
-        let _ = f.from_client(r#"{"method":"notifications/cancelled","params":{"requestId":7}}"#);
+        let _ = f.from_client(br#"{"id":7,"method":"tools/call","params":{"name":"t"}}"#);
+        let _ = f.from_client(br#"{"method":"notifications/cancelled","params":{"requestId":7}}"#);
         assert!(f.pending.is_empty());
+    }
+
+    const TOOLS: &str = r#"{"id":"a","result":{"tools":[
+        {"name":"get","outputSchema":{},"annotations":{"readOnlyHint":true}},
+        {"name":"raw","outputSchema":{},"annotations":{"readOnlyHint":true}},
+        {"name":"update","annotations":{"readOnlyHint":false}},
+        {"name":"delete_all","annotations":{"readOnlyHint":true}},
+        {"name":"create"}]}}"#;
+
+    /// Names shown to the client.
+    fn list(f: &mut Filter) -> Vec<String> {
+        assert!(matches!(f.from_client(LIST.as_bytes()), FromClient::Forward));
+        let out = Json::parse(&f.from_server(&TOOLS.replace('\n', "")).unwrap()).unwrap();
+        let Some(Json::Arr(tools)) = out.get("result").and_then(|r| r.get("tools")) else { panic!() };
+        tools.iter().map(|t| t.get("name").unwrap().as_str().unwrap().to_owned()).collect()
+    }
+
+    fn blocked(f: &mut Filter, line: &str) -> bool {
+        match f.from_client(line.as_bytes()) {
+            FromClient::Forward => false,
+            FromClient::Drop => true,
+            FromClient::Reply(r) => {
+                assert!(r.contains("isError\":true") || r.contains("-32600"), "{r}");
+                true
+            }
+        }
+    }
+
+    fn calls(f: &mut Filter, tool: &str) -> bool {
+        !blocked(f, &format!(r#"{{"id":1,"method":"tools/call","params":{{"name":"{tool}"}}}}"#))
+    }
+
+    #[test]
+    fn policy_hides_and_blocks() {
+        let mut f = with(r#"policy = { read_only = true, deny = ["x.delete_*"], allow = ["x.create"] }"#);
+        assert!(!calls(&mut f, "get"), "nothing is known to be read-only before the first listing");
+        assert!(calls(&mut f, "create") && !calls(&mut f, "delete_all"));
+        assert_eq!(list(&mut f), ["get", "raw", "create", "read_result"]);
+        for (tool, want) in
+            [("get", true), ("create", true), ("update", false), ("delete_all", false), ("nope", false)]
+        {
+            assert_eq!(calls(&mut f, tool), want, "{tool}");
+        }
+        assert!(f.take_warnings().is_empty());
+        assert_eq!(f.take_events().iter().filter(|e| matches!(e, Event::Blocked { .. })).count(), 5);
+
+        let mut f = with(r#"policy = { deny = ["x.*"] }"#);
+        assert!(list(&mut f).is_empty(), "no reader without tools");
+        let mut f = with(r#"policy = { deny = ["other.*"] }"#);
+        assert_eq!(list(&mut f).len(), 6);
+    }
+
+    #[test]
+    fn policy_cannot_be_bypassed_by_message_shape() {
+        let lines = [
+            r#"[{"id":1,"method":"tools/call","params":{"name":"delete_all"}}]"#,
+            r#"{"id":1,"method":"ping","method":"tools/call","params":{"name":"delete_all"}}"#,
+            r#"{"id":1,"method":"tools/call","params":{"name":"get","name":"delete_all"}}"#,
+            r#"{"id":1,"method":"tools/call","params":{"n\u0061me":"delete\u005fall"}}"#,
+            r#"{"method":"tools/call","params":{"name":"delete_all"}}"#,
+            r#"{"id":null,"method":"tools/call","params":{"name":"delete_all"}}"#,
+            r#"{"id":1,"method":"tools/call"}"#,
+        ];
+        let mut f = with(r#"policy = { deny = ["x.delete_all"] }"#);
+        list(&mut f);
+        for l in lines {
+            assert!(blocked(&mut f, l), "{l}");
+        }
+        assert!(matches!(f.from_client(b"\xff"), FromClient::Reply(_)));
+        assert!(!blocked(&mut f, "\n") && calls(&mut f, "get"));
+        let mut open = filter(100);
+        assert!(!blocked(&mut open, lines[0]), "without a policy, batches pass");
+    }
+
+    #[test]
+    fn warns_once_about_rules_that_match_nothing() {
+        let mut f = with(r#"policy = { deny = ["x.remove_*", "other.remove_*"], allow = ["x.get"] }"#);
+        list(&mut f);
+        list(&mut f);
+        let w = f.take_warnings();
+        assert!(w.len() == 1 && w[0].contains("x.remove_*"), "{w:?}");
+    }
+
+    #[test]
+    fn compression_can_be_turned_off_per_tool() {
+        let mut f = with("threshold_tokens = 100\n[tools.\"x.raw\"]\ncompress = false");
+        assert!(matches!(f.from_client(LIST.as_bytes()), FromClient::Forward));
+        let out = f.from_server(&TOOLS.replace('\n', "")).unwrap();
+        assert_eq!(out.matches("outputSchema").count(), 1, "kept only where results stay unchanged");
+        let data = block(&rows(300, ""));
+        assert!(call(&mut f, "raw", &data).is_none() && call(&mut f, "get", &data).is_some());
+        let events = f.take_events();
+        assert!(matches!(&events[0], Event::Unchanged { tool, .. } if tool == "raw"));
+        assert!(matches!(&events[1], Event::Condensed { original, sent, .. } if original > sent));
     }
 }

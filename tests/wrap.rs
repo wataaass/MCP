@@ -15,6 +15,36 @@ fn fake() -> PathBuf {
     PathBuf::from(BIN).parent().unwrap().join("examples").join(name)
 }
 
+/// A folder that is removed at the end of the test.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let dir = std::env::temp_dir().join(format!("resultlens-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    /// The proxy, with its settings and statistics in this folder instead of the user's.
+    fn proxy(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.args(args).env("XDG_CONFIG_HOME", &self.0).env("XDG_STATE_HOME", &self.0);
+        cmd
+    }
+
+    fn configure(&self, text: &str) {
+        std::fs::create_dir_all(self.0.join("resultlens")).unwrap();
+        std::fs::write(self.0.join("resultlens/config.toml"), text).unwrap();
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct Session {
     child: Child,
     input: Option<ChildStdin>,
@@ -45,8 +75,10 @@ impl Session {
     }
 
     fn wrapped(version: &'static str) -> Session {
-        let mut cmd = Command::new(BIN);
-        cmd.args(["wrap", "--name", "fake", "--"]).arg(fake());
+        // No settings folder exists here, so the defaults apply.
+        let nowhere = TempDir(std::env::temp_dir().join("resultlens-no-such-folder"));
+        let mut cmd = nowhere.proxy(&["wrap", "--name", "fake", "--no-stats", "--"]);
+        cmd.arg(fake());
         Session::start(cmd, version)
     }
 
@@ -183,16 +215,69 @@ fn exit_code_and_missing_command() {
     assert_eq!(s.raw("tools/call", json!({"name": "quit"})), "");
     assert_eq!(s.child.wait().unwrap().code(), Some(7));
 
-    let out = Command::new(BIN).args(["wrap", "--", "no-such-command-xyz"]).output().unwrap();
+    let out = TempDir::new("missing")
+        .proxy(&["wrap", "--name", "x", "--", "no-such-command-xyz"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no-such-command-xyz"));
 }
 
+#[test]
+fn policy_and_statistics_end_to_end() {
+    let dir = TempDir::new("policy");
+    dir.configure("[policy]\ndeny = [\"fake.structured\"]\n");
+    let mut cmd = dir.proxy(&["wrap", "--name", "fake", "--read-only", "--"]);
+    cmd.arg(fake());
+    let mut s = Session::start(cmd, "2025-11-25");
+    let mut names = Vec::new();
+    for params in [json!({}), json!({"cursor": "2"})] {
+        let page: Value = serde_json::from_str(&s.raw("tools/list", params)).unwrap();
+        let tools = page["result"]["tools"].as_array().unwrap().clone();
+        names.extend(tools.iter().map(|t| t["name"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(names, ["small", "rows", "read_result"]);
+    for tool in ["structured", "unlisted"] {
+        let r = s.call(tool, json!({}));
+        assert!(r["isError"] == true && text(&r).contains("resultlens blocked"), "{r}");
+    }
+    let big = s.call("rows", json!({}));
+    s.call("read_result", json!({"id": id_in(text(&big)), "path": "$.items[0]"}));
+    s.call("small", json!({"secret": "hunter2"}));
+    drop(s);
+
+    let out = dir.proxy(&["stats"]).output().unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    let row = |name: &str| {
+        let line = out.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("{name}\n{out}"));
+        line.split_whitespace().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(row("fake.rows")[1..5], ["1", "1", "1", "0"], "{out}");
+    assert_eq!(row("fake.structured")[4], "1", "{out}");
+    assert_eq!(row("total")[1..5], ["2", "1", "1", "2"], "{out}");
+    let saved = std::fs::read_to_string(dir.0.join("resultlens/stats.jsonl")).unwrap();
+    assert!(!saved.contains("hunter2") && !saved.contains("Row number"), "{saved}");
+}
+
+#[test]
+fn bad_settings_stop_the_proxy() {
+    let dir = TempDir::new("badconfig");
+    dir.configure("[policy]\ndeny = [\"delete_*\"]\n");
+    let mut cmd = dir.proxy(&["wrap", "--name", "fake", "--"]);
+    let out = cmd.arg(fake()).stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(1) && err.contains("config.toml") && err.contains("*.delete_*"),
+        "{err}"
+    );
+}
+
 /// Starts a server with a grandchild, stops the proxy with `stop`, and checks nothing survives.
 fn leaves_nothing_behind(name: &str, stop: impl FnOnce(&mut Session)) {
-    let file = std::env::temp_dir().join(format!("resultlens-{name}-{}", std::process::id()));
-    let mut cmd = Command::new(BIN);
-    cmd.arg("wrap").arg("--").arg(fake()).env("FAKE_LINGER", &file);
+    let dir = TempDir::new(name);
+    let file = dir.0.join("alive");
+    let mut cmd = dir.proxy(&["wrap", "--name", "x", "--"]);
+    cmd.arg(fake()).env("FAKE_LINGER", &file);
     let mut s = Session::start(cmd, "2025-11-25");
     let started = Instant::now();
     while !file.exists() {
@@ -207,7 +292,6 @@ fn leaves_nothing_behind(name: &str, stop: impl FnOnce(&mut Session)) {
     let before = std::fs::read_to_string(&file).unwrap();
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(before, std::fs::read_to_string(&file).unwrap(), "grandchild is still running");
-    let _ = std::fs::remove_file(&file);
 }
 
 #[test]

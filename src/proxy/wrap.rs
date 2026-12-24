@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::mpsc;
 
 use super::filter::{Filter, FromClient};
+use crate::stats::Recorder;
 
 /// How long the server may take to exit after its input closes.
 const GRACE: Duration = Duration::from_secs(3);
@@ -18,7 +19,12 @@ const GRACE: Duration = Duration::from_secs(3);
 const DRAIN: Duration = Duration::from_millis(500);
 
 /// Returns the exit code to use.
-pub async fn run(program: OsString, args: Vec<OsString>, filter: Filter) -> Result<i32> {
+pub async fn run(
+    program: OsString,
+    args: Vec<OsString>,
+    filter: Filter,
+    stats: Option<Recorder>,
+) -> Result<i32> {
     // On Windows this also finds `npx.cmd` and the like, which plain spawning does not.
     let path =
         which::which(&program).with_context(|| format!("cannot find the MCP server command {program:?}"))?;
@@ -35,11 +41,11 @@ pub async fn run(program: OsString, args: Vec<OsString>, filter: Filter) -> Resu
     let child_in = child.stdin().take().context("server has no stdin")?;
     let child_out = child.stdout().take().context("server has no stdout")?;
 
-    let filter = Arc::new(Mutex::new(filter));
+    let shared = Arc::new(Shared { filter: Mutex::new(filter), stats: Mutex::new(stats) });
     let (to_client, outbox) = mpsc::channel(64);
     let writer = tokio::spawn(write_lines(tokio::io::stdout(), outbox));
-    let mut up = tokio::spawn(client_to_server(child_in, filter.clone(), to_client.clone()));
-    let mut down = tokio::spawn(server_to_client(child_out, filter, to_client));
+    let mut up = tokio::spawn(client_to_server(child_in, shared.clone(), to_client.clone()));
+    let mut down = tokio::spawn(server_to_client(child_out, shared.clone(), to_client));
 
     let mut server = child.inner_mut().wait(); // the outer `wait` also waits for descendants
     let mut status = None;
@@ -67,24 +73,46 @@ pub async fn run(program: OsString, args: Vec<OsString>, filter: Filter) -> Resu
     up.abort();
     down.abort();
     let _ = tokio::time::timeout(GRACE, writer).await;
+    if let Some(stats) = shared.stats.lock().expect("never poisoned").take() {
+        stats.finish();
+    }
     Ok(match status {
         Some(Ok(s)) if server_ended => s.code().unwrap_or(1),
         _ => 0,
     })
 }
 
+struct Shared {
+    filter: Mutex<Filter>,
+    stats: Mutex<Option<Recorder>>,
+}
+
+impl Shared {
+    /// Runs one step of the filter and passes on what it reports.
+    fn with<T>(&self, step: impl FnOnce(&mut Filter) -> T) -> T {
+        let (out, events, warnings) = {
+            let mut filter = self.filter.lock().expect("filter does not panic");
+            (step(&mut filter), filter.take_events(), filter.take_warnings())
+        };
+        for w in warnings {
+            eprintln!("resultlens: warning: {w}");
+        }
+        if let Some(stats) = self.stats.lock().expect("never poisoned").as_ref() {
+            events.into_iter().for_each(|e| stats.record(e));
+        }
+        out
+    }
+}
+
 async fn client_to_server(
     mut server: impl AsyncWrite + Unpin,
-    filter: Arc<Mutex<Filter>>,
+    shared: Arc<Shared>,
     to_client: mpsc::Sender<Vec<u8>>,
 ) {
     let mut input = BufReader::new(tokio::io::stdin());
     while let Some(line) = read_line(&mut input).await {
-        let action = match std::str::from_utf8(&line) {
-            Ok(s) => filter.lock().expect("filter does not panic").from_client(s),
-            Err(_) => FromClient::Forward,
-        };
-        match action {
+        match shared.with(|f| f.from_client(&line)) {
+            FromClient::Drop => {}
             FromClient::Reply(s) => {
                 if to_client.send((s + "\n").into_bytes()).await.is_err() {
                     return;
@@ -101,14 +129,12 @@ async fn client_to_server(
 
 async fn server_to_client(
     server: impl AsyncRead + Unpin,
-    filter: Arc<Mutex<Filter>>,
+    shared: Arc<Shared>,
     to_client: mpsc::Sender<Vec<u8>>,
 ) {
     let mut output = BufReader::new(server);
     while let Some(line) = read_line(&mut output).await {
-        let new = std::str::from_utf8(&line)
-            .ok()
-            .and_then(|s| filter.lock().expect("filter does not panic").from_server(s));
+        let new = std::str::from_utf8(&line).ok().and_then(|s| shared.with(|f| f.from_server(s)));
         if to_client.send(new.map_or(line, |s| (s + "\n").into_bytes())).await.is_err() {
             return;
         }
