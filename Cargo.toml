@@ -1,0 +1,29 @@
+[package]
+name = "resultlens"
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.88"
+description = "Local MCP proxy that condenses large tool results and lets the model read back only the parts it needs"
+repository = "https://github.com/wataaass/MCP"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+process-wrap = { version = "11.1", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "process-group"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+tiktoken-rs = "0.12.1"
+tokio = { version = "1.55", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+which = "8"
+
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+panic = "abort"
+
+# The tokenizer is very slow without optimization.
+[profile.dev.package."*"]
+opt-level = 2
