@@ -11,7 +11,9 @@ use clap::ValueEnum;
 
 use crate::json::Json;
 use crate::proxy::http::{self, Probe};
+use crate::proxy::lazy::CALL;
 use claude_code::{ClaudeCode, Scope};
+use entry::How;
 use file::ConfigFile;
 
 #[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
@@ -21,6 +23,10 @@ pub enum Client {
     /// Called Cursor until November 2026
     #[value(alias = "cursor")]
     GrokBuild,
+    Zed,
+    Cline,
+    #[value(alias = "lm-studio")]
+    LmStudio,
 }
 
 /// What to do, and with which servers.
@@ -30,6 +36,8 @@ pub struct Request {
     /// Empty for all servers.
     pub names: Vec<String>,
     pub undo: bool,
+    /// Wrap with `--lazy`.
+    pub lazy: bool,
     pub apply: bool,
     pub exe: String,
     /// For entries on their way through `claude mcp`.
@@ -59,21 +67,22 @@ pub async fn run(request: &Request) -> Result<bool> {
             continue;
         }
         println!("{title}");
+        let cline = matches!(&place, Place::File(file) if file.is_cline());
         let mut changes = Vec::new();
         for (name, entry) in servers {
             found += 1;
             let result = match (&place, request.undo) {
-                (_, true) => match entry::unwrap(entry) {
+                (_, true) => match entry::unwrap(entry, cline) {
                     Some(result) => result,
                     None => Err("not wrapped".into()),
                 },
                 (Place::ClaudeCode(scope), false) if !entry::is_wrapped(entry) => {
                     match claude_code::refuse(scope, entry) {
                         Some(why) => Err(why),
-                        None => wrap(request, name, entry).await,
+                        None => wrap(request, name, entry, cline).await,
                     }
                 }
-                (_, false) => wrap(request, name, entry).await,
+                (_, false) => wrap(request, name, entry, cline).await,
             };
             match result {
                 Ok(new) => changes.push((name.clone(), entry.clone(), new)),
@@ -114,14 +123,19 @@ pub async fn run(request: &Request) -> Result<bool> {
         println!("Start your client again to use the original servers.");
     } else {
         println!("Start your client again to use the proxy. `resultlens undo` reverses this.");
+        if request.lazy {
+            println!("Permissions of your client for single tools do not apply behind {CALL}; use the");
+            println!("[policy] settings of resultlens to block tools.");
+        }
     }
     Ok(good)
 }
 
-async fn wrap(request: &Request, name: &str, entry: &Json) -> Result<Json, String> {
-    let new = entry::wrap(&request.exe, name, entry)?;
+async fn wrap(request: &Request, name: &str, entry: &Json, cline: bool) -> Result<Json, String> {
+    let new = entry::wrap(How { exe: &request.exe, name, lazy: request.lazy, cline }, entry)?;
+    let entry = entry::nested(entry).unwrap_or(entry);
     if entry.get("command").is_none() {
-        let (url, headers) = entry::remote(entry)?;
+        let (url, headers) = entry::remote(entry, cline)?;
         // Only the client can fill in variables, so such servers cannot be tried.
         let open = url.contains("${") || headers.iter().any(|(_, v)| v.contains("${"));
         if !open {
@@ -204,6 +218,9 @@ fn places(request: &Request) -> Result<Vec<Found>> {
             }
             Client::ClaudeDesktop => ("Claude Desktop", claude_desktop_files()?),
             Client::GrokBuild => ("Grok Build", vec![home()?.join(".cursor").join("mcp.json")]),
+            Client::Zed => ("Zed", vec![zed_file()?]),
+            Client::Cline => ("Cline", vec![cline_file()?]),
+            Client::LmStudio => ("LM Studio", vec![lm_studio_folder()?.join("mcp.json")]),
         };
         let existing: Vec<_> = files.iter().filter(|p| p.is_file()).collect();
         if existing.is_empty() && asked {
@@ -241,6 +258,43 @@ fn home() -> Result<PathBuf> {
 fn claude_code_file() -> Result<PathBuf> {
     let dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
     Ok(dir.map_or_else(home, Ok)?.join(".claude.json"))
+}
+
+/// The value of a variable that names a folder or file.
+fn path_var(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+fn zed_file() -> Result<PathBuf> {
+    const FILE: &str = "settings.json";
+    if cfg!(windows) {
+        return Ok(path_var("APPDATA").context("APPDATA is not set")?.join("Zed").join(FILE));
+    }
+    let config = path_var("XDG_CONFIG_HOME").filter(|_| !cfg!(target_os = "macos"));
+    Ok(config.map_or_else(|| Ok(home()?.join(".config")), anyhow::Ok)?.join("zed").join(FILE))
+}
+
+/// The place that all editions of Cline share since 2026.
+fn cline_file() -> Result<PathBuf> {
+    if let Some(file) = path_var("CLINE_MCP_SETTINGS_PATH") {
+        return Ok(file);
+    }
+    let data = match (path_var("CLINE_DATA_DIR"), path_var("CLINE_DIR")) {
+        (Some(data), _) => data,
+        (None, Some(dir)) => dir.join("data"),
+        (None, None) => home()?.join(".cline").join("data"),
+    };
+    Ok(data.join("settings").join(file::CLINE_FILE))
+}
+
+/// Looks in the same order as LM Studio's own library.
+fn lm_studio_folder() -> Result<PathBuf> {
+    let home = home()?;
+    if let Ok(text) = std::fs::read_to_string(home.join(".lmstudio-home-pointer")) {
+        return Ok(PathBuf::from(text.trim()));
+    }
+    let old = home.join(".cache").join("lm-studio");
+    Ok(if old.is_dir() { old } else { home.join(".lmstudio") })
 }
 
 /// Every place where Claude Desktop can keep its configuration, the usual one first.

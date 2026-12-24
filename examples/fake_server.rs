@@ -265,7 +265,9 @@ fn exchange(mut out: TcpStream) -> std::io::Result<()> {
             for (name, header) in [("regional", "Region"), ("invalid", "not a name")] {
                 let schema = json!({"properties": {"region": {"type": "string", "x-mcp-header": header}}});
                 let tools = value["result"]["tools"].as_array_mut().unwrap();
-                tools.push(json!({"name": name, "inputSchema": schema}));
+                // Long enough for lazy mode to hide it.
+                let about = format!("Look up a region. {}", "More about regions. ".repeat(600));
+                tools.push(json!({"name": name, "description": about, "inputSchema": schema}));
             }
             lines[0] = value.to_string();
         }

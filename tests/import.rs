@@ -36,7 +36,10 @@ impl Home {
             cmd.env(var, &self.0.0);
         }
         cmd.env("APPDATA", self.path("roaming")).env("LOCALAPPDATA", self.path("local"));
-        cmd.env("PATH", self.path("bin")).env("NO_PROXY", "127.0.0.1").env_remove("CLAUDECODE");
+        cmd.env("PATH", self.path("bin")).env("NO_PROXY", "127.0.0.1");
+        for var in ["CLAUDECODE", "CLINE_MCP_SETTINGS_PATH", "CLINE_DATA_DIR", "CLINE_DIR"] {
+            cmd.env_remove(var);
+        }
         cmd
     }
 
@@ -157,6 +160,72 @@ fn three_clients_there_and_back() {
     assert!(left.is_empty(), "no copies of secrets stay behind: {left:?}");
 }
 
+/// Zed keeps its servers among all other settings, with comments.
+#[test]
+fn comments_and_other_settings_stay() {
+    let home = Home::new("zed");
+    let (config, folder) = match (cfg!(windows), cfg!(target_os = "macos")) {
+        (true, _) => ("roaming/Zed/settings.json", "roaming/Zed"),
+        (_, true) => (".config/zed/settings.json", ".config/zed"),
+        _ => ("zed/settings.json", "zed"),
+    };
+    let fake = json!(fake()).to_string();
+    let old = format!(
+        "// Zed settings\n{{\n  \"theme\": \"One\", // {{ mine\n  \"context_servers\": {{\n    /* local */\n    \"one\": {{ \"command\": {fake} }},\n    \"ext\": {{ \"settings\": {{}} }},\n  }},\n}}\n"
+    );
+    let path = home.write(config, &old);
+    let (ok, out) = home.run(&["import", "--client", "zed", "--lazy", "--apply"]);
+    assert!(ok && out.contains("+ one: wrapped") && out.contains("ext: skipped"), "{out}");
+    assert!(out.contains("Permissions"), "{out}");
+    let new = read(&path);
+    let (head, tail) = old.split_once(&format!("{{ \"command\": {fake} }}")).unwrap();
+    let entry = new.strip_prefix(head).and_then(|n| n.strip_suffix(tail)).expect("only the entry changes");
+    assert!(entry.contains("\n      \"args\": [\n        \"wrap\""), "{entry}");
+    start(&home, &serde_json::from_str(entry).unwrap());
+
+    // A new comment survives, at the cost of a leftover backup.
+    std::fs::write(&path, new.replace("/* local */", "/* my own */")).unwrap();
+    let (ok, out) = home.run(&["undo"]);
+    let restored = read(&path);
+    assert!(ok && restored.contains("/* my own */") && !restored.contains("wrap"), "{out}\n{restored}");
+    let backup = home.path(folder).join("settings.json.resultlens-backup");
+    assert_eq!(read(&backup), old);
+
+    std::fs::write(&path, &old).unwrap();
+    assert!(home.run(&["import", "--apply"]).0 && read(&path) != old);
+    assert!(home.run(&["undo"]).0 && read(&path) == old && !backup.exists());
+}
+
+#[test]
+fn cline_and_lm_studio() {
+    let home = Home::new("cline");
+    let server = Server::start(None);
+    let cline = json!({"mcpServers": {
+        "flat": {"type": "streamableHttp", "url": server.url(), "autoApprove": ["x"]},
+        "old": {"url": server.url()},
+        "nested": {"transport": {"type": "stdio", "command": fake()}, "disabled": true}}});
+    let cline_path = home.write(".cline/data/settings/cline_mcp_settings.json", &cline.to_string());
+    let studio_path =
+        home.write(".lmstudio/mcp.json", &json!({"mcpServers": {"far": {"url": server.url()}}}).to_string());
+    let (ok, out) = home.run(&["import", "--apply"]);
+    assert!(ok && out.contains("old: skipped, it uses the \"sse\""), "{out}");
+    for name in ["flat", "nested", "far"] {
+        assert!(out.contains(&format!("+ {name}: wrapped")), "{out}");
+    }
+    start(&home, &parse(&cline_path)["mcpServers"]["flat"]);
+    start(&home, &parse(&cline_path)["mcpServers"]["nested"]["transport"]);
+    start(&home, &parse(&studio_path)["mcpServers"]["far"]);
+
+    // Another entry was added, so the old file cannot simply come back.
+    let mut root = parse(&cline_path);
+    root["mcpServers"]["new"] = json!({"command": "z"});
+    std::fs::write(&cline_path, root.to_string()).unwrap();
+    assert!(home.run(&["undo"]).0);
+    let mut want = cline;
+    want["mcpServers"]["new"] = json!({"command": "z"});
+    assert_eq!(parse(&cline_path), want);
+}
+
 #[test]
 fn undo_keeps_what_was_changed_since() {
     let home = Home::new("undo");
@@ -195,10 +264,10 @@ fn trouble_does_not_lose_entries() {
     assert!(!ok && out.contains("cannot find the `claude` command"), "{out}");
     assert_eq!(parse(&code), before);
 
-    let commented = "{ // mine\n \"mcpServers\": {\"a\": {\"command\": \"x\"}}}";
-    let path = home.write("c.json", commented);
+    let broken = "{\"mcpServers\": {\"a\": {\"command\": \"x\"}}";
+    let path = home.write("c.json", broken);
     let (ok, out) = home.run(&["import", "--apply", "--file", path.to_str().unwrap()]);
-    assert!(!ok && out.contains("comments") && read(&path) == commented, "{out}");
+    assert!(!ok && out.contains("not valid JSON") && read(&path) == broken, "{out}");
     let (ok, out) = home.run(&["import", "--client", "cursor"]);
     assert!(!ok && out.contains("Grok Build has no configuration"), "{out}");
     let (ok, out) = home.run(&["import", "nope"]);

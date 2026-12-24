@@ -15,6 +15,8 @@ pub struct Config {
     /// Results above this many tokens are condensed.
     pub threshold_tokens: usize,
     pub stats: bool,
+    /// Show the model a list of names instead of every tool definition.
+    pub lazy: bool,
     pub policy: Policy,
     pub tools: BTreeMap<String, Tool>,
 }
@@ -27,7 +29,13 @@ pub struct Tool {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { threshold_tokens: 4000, stats: true, policy: Policy::default(), tools: BTreeMap::new() }
+        Config {
+            threshold_tokens: 4000,
+            stats: true,
+            lazy: false,
+            policy: Policy::default(),
+            tools: BTreeMap::new(),
+        }
     }
 }
 

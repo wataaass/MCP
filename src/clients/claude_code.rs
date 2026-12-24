@@ -67,7 +67,7 @@ impl ClaudeCode {
         new: &Json,
         saved: &Path,
     ) -> Result<()> {
-        save(saved, &old.to_pretty("  "))?;
+        save(saved, &old.to_pretty("  ", ""))?;
         let result = remove(claude, scope, name)
             .and_then(|()| add(claude, scope, name, new))
             .and_then(|()| self.check(scope, name, new));

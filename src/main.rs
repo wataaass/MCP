@@ -34,6 +34,10 @@ enum Command {
         /// Do it
         #[arg(long)]
         apply: bool,
+        /// Wrap with --lazy, for clients that send every tool definition to the model. Permissions of
+        /// the client for single tools no longer apply then
+        #[arg(long)]
+        lazy: bool,
         #[command(flatten)]
         which: Which,
     },
@@ -60,7 +64,7 @@ struct Which {
     /// Only this client; repeatable [default: all that are found]
     #[arg(long, value_enum)]
     client: Vec<Client>,
-    /// A configuration file with `mcpServers`, such as a project's .mcp.json; repeatable
+    /// Another configuration file, such as a project's .mcp.json; repeatable
     #[arg(long, value_name = "FILE")]
     file: Vec<PathBuf>,
 }
@@ -76,6 +80,10 @@ struct Wrap {
     /// Block every tool that the server does not mark as read-only
     #[arg(long)]
     read_only: bool,
+    /// Show the model a list of tool names instead of every definition, for clients that load all
+    /// tools at once. Servers with few tools stay as they are
+    #[arg(long)]
+    lazy: bool,
     /// Do not record token counts
     #[arg(long)]
     no_stats: bool,
@@ -107,8 +115,8 @@ struct Wrap {
 async fn main() {
     let result = match Cli::parse().command {
         Command::Wrap(args) => run_wrap(*args).await,
-        Command::Import { apply, which } => change(which, false, apply).await,
-        Command::Undo { dry_run, which } => change(which, true, !dry_run).await,
+        Command::Import { apply, lazy, which } => change(which, false, apply, lazy).await,
+        Command::Undo { dry_run, which } => change(which, true, !dry_run, false).await,
         Command::Stats { days } => state_dir().and_then(|d| stats::report(&d, days)).map(|text| {
             print!("{text}");
             0
@@ -122,13 +130,21 @@ async fn main() {
     std::process::exit(code);
 }
 
-async fn change(which: Which, undo: bool, apply: bool) -> Result<i32> {
+async fn change(which: Which, undo: bool, apply: bool, lazy: bool) -> Result<i32> {
     // Clients started from the desktop often do not know the PATH of a terminal.
     let exe = std::env::current_exe().context("cannot find the path of resultlens")?;
     let exe = exe.into_os_string().into_string().ok().context("the path of resultlens is not UTF-8")?;
     let state_dir = state_dir()?;
-    let request =
-        Request { clients: which.client, files: which.file, names: which.names, undo, apply, exe, state_dir };
+    let request = Request {
+        clients: which.client,
+        files: which.file,
+        names: which.names,
+        undo,
+        lazy,
+        apply,
+        exe,
+        state_dir,
+    };
     Ok(if clients::run(&request).await? { 0 } else { 1 })
 }
 
@@ -187,6 +203,7 @@ async fn run_wrap(args: Wrap) -> Result<i32> {
     let mut config = Config::load(args.config.as_deref())?;
     config.threshold_tokens = args.threshold.unwrap_or(config.threshold_tokens);
     config.policy.read_only |= args.read_only;
+    config.lazy |= args.lazy;
     config.stats &= !args.no_stats;
     // Statistics are a convenience: without them the proxy still has to work.
     let recorder = config

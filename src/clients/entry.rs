@@ -7,13 +7,30 @@ use crate::json::Json;
 /// Prefix of the environment variables that carry what must not show up in the arguments.
 const VAR: &str = "RESULTLENS_";
 
+/// How to wrap an entry.
+#[derive(Clone, Copy)]
+pub struct How<'a> {
+    pub exe: &'a str,
+    pub name: &'a str,
+    /// Add `--lazy`.
+    pub lazy: bool,
+    /// Whether this is for Cline.
+    pub cline: bool,
+}
+
 /// Wraps an entry, or says why it is left alone.
-pub fn wrap(exe: &str, name: &str, entry: &Json) -> Result<Json, String> {
+pub fn wrap(how: How, entry: &Json) -> Result<Json, String> {
+    if let Some(inner) = nested(entry) {
+        return Ok(replace_nested(entry, wrap(how, inner)?));
+    }
     let Json::Obj(members) = entry else { return Err("it is not a server entry".into()) };
     if is_wrapped(entry) {
         return Err("already wrapped".into());
     }
-    let mut args = vec!["wrap".to_owned(), "--name".into(), name.into()];
+    let mut args = vec!["wrap".to_owned(), "--name".into(), how.name.into()];
+    if how.lazy {
+        args.push("--lazy".into());
+    }
     let mut out: Vec<(String, Json)> = Vec::new();
     if let Some(command) = entry.get("command") {
         args.push("--".into());
@@ -21,7 +38,7 @@ pub fn wrap(exe: &str, name: &str, entry: &Json) -> Result<Json, String> {
         args.extend(strings(entry.get("args")).ok_or("its arguments are not text")?);
         out.extend(members.iter().filter(|(k, _)| k != "args").cloned());
     } else if let Some(url) = entry.get("url").and_then(Json::as_str) {
-        remote(entry)?;
+        remote(entry, how.cline)?;
         let mut env = match entry.get("env") {
             Some(Json::Obj(env)) => env.clone(),
             _ => Vec::new(),
@@ -39,7 +56,7 @@ pub fn wrap(exe: &str, name: &str, entry: &Json) -> Result<Json, String> {
         for (key, value) in members {
             match key.as_str() {
                 "url" => out.push(("command".into(), Json::Null)),
-                "type" => out.push(("type".into(), Json::str("stdio"))),
+                "type" | "transportType" => out.push((key.clone(), Json::str("stdio"))),
                 "headers" | "env" => {}
                 _ => out.push((key.clone(), value.clone())),
             }
@@ -50,16 +67,32 @@ pub fn wrap(exe: &str, name: &str, entry: &Json) -> Result<Json, String> {
     } else {
         return Err("it has neither a command nor a URL".into());
     }
-    put_command(&mut out, exe, args);
+    put_command(&mut out, how.exe, args);
     Ok(Json::Obj(out))
 }
 
 /// The entry as it was before `wrap`. `None` if it is not wrapped.
-pub fn unwrap(entry: &Json) -> Option<Result<Json, String>> {
-    is_wrapped(entry).then(|| unwrap_known(entry))
+pub fn unwrap(entry: &Json, cline: bool) -> Option<Result<Json, String>> {
+    if let Some(inner) = nested(entry) {
+        return unwrap(inner, cline).map(|new| Ok(replace_nested(entry, new?)));
+    }
+    is_wrapped(entry).then(|| unwrap_known(entry, cline))
 }
 
-fn unwrap_known(entry: &Json) -> Result<Json, String> {
+/// Cline can also keep the details of a server one level deeper.
+pub fn nested(entry: &Json) -> Option<&Json> {
+    entry.get("transport").filter(|t| matches!(t, Json::Obj(_)))
+}
+
+fn replace_nested(entry: &Json, new: Json) -> Json {
+    let mut entry = entry.clone();
+    if let Some(inner) = entry.get_mut("transport") {
+        *inner = new;
+    }
+    entry
+}
+
+fn unwrap_known(entry: &Json, cline: bool) -> Result<Json, String> {
     let Json::Obj(members) = entry else { return Err("it is not a server entry".into()) };
     let args = strings(entry.get("args")).ok_or("its arguments are not text")?;
     let mut env = match entry.get("env") {
@@ -76,7 +109,7 @@ fn unwrap_known(entry: &Json) -> Result<Json, String> {
             put_command(&mut out, &command, rest.collect());
             return Ok(Json::Obj(out));
         }
-        if matches!(arg.as_str(), "--read-only" | "--no-stats") {
+        if matches!(arg.as_str(), "--read-only" | "--no-stats" | "--lazy") {
             continue;
         }
         let (flag, value) = match arg.split_once('=') {
@@ -118,7 +151,8 @@ fn unwrap_known(entry: &Json) -> Result<Json, String> {
                     out.push(("headers".to_owned(), Json::Obj(headers)));
                 }
             }
-            "type" => out.push(("type".to_owned(), Json::str("http"))),
+            "type" => out.push((key.clone(), Json::str(if cline { "streamableHttp" } else { "http" }))),
+            "transportType" => out.push((key.clone(), Json::str("http"))),
             "args" => {}
             "env" if env.is_empty() => {}
             "env" => out.push(("env".to_owned(), Json::Obj(env.clone()))),
@@ -129,6 +163,7 @@ fn unwrap_known(entry: &Json) -> Result<Json, String> {
 }
 
 pub fn is_wrapped(entry: &Json) -> bool {
+    let entry = nested(entry).unwrap_or(entry);
     let command = entry.get("command").and_then(Json::as_str).unwrap_or_default();
     // Both separators, as a configuration can be looked at on another system.
     let program = command.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
@@ -158,8 +193,11 @@ pub fn same(a: &Json, b: &Json) -> bool {
 }
 
 /// The URL and headers of a remote entry.
-pub fn remote(entry: &Json) -> Result<(String, Vec<(String, String)>), String> {
-    let kind = entry.get("type").and_then(Json::as_str).unwrap_or("http").to_ascii_lowercase();
+pub fn remote(entry: &Json, cline: bool) -> Result<(String, Vec<(String, String)>), String> {
+    // Cline takes a URL without a type for the old transport.
+    let default = if cline { "sse" } else { "http" };
+    let kind = entry.get("type").or_else(|| entry.get("transportType"));
+    let kind = kind.and_then(Json::as_str).unwrap_or(default).to_ascii_lowercase();
     if !matches!(kind.as_str(), "http" | "streamable-http" | "streamablehttp") {
         return Err(format!("it uses the {kind:?} transport, which is not supported"));
     }
@@ -223,7 +261,13 @@ fn pairs(map: Option<&Json>) -> Option<Vec<(String, String)>> {
 mod tests {
     use super::*;
 
-    const EXE: &str = "/opt/resultlens";
+    fn wrap(name: &str, entry: &Json) -> Result<Json, String> {
+        super::wrap(How { exe: "/opt/resultlens", name, lazy: false, cline: false }, entry)
+    }
+
+    fn unwrap(entry: &Json) -> Option<Result<Json, String>> {
+        super::unwrap(entry, false)
+    }
 
     fn json(text: &str) -> Json {
         Json::parse(text).unwrap()
@@ -234,13 +278,13 @@ mod tests {
         let entry = json(
             r#"{"type":"stdio","command":"npx","args":["-y","srv","--","x"],"env":{"K":"${T}"},"timeout":5}"#,
         );
-        let wrapped = wrap(EXE, "a b", &entry).unwrap();
+        let wrapped = wrap("a b", &entry).unwrap();
         assert_eq!(
             wrapped.to_text(),
             r#"{"type":"stdio","command":"/opt/resultlens","args":["wrap","--name","a b","--","npx","-y","srv","--","x"],"env":{"K":"${T}"},"timeout":5}"#
         );
         assert_eq!(unwrap(&wrapped).unwrap().unwrap(), entry);
-        assert_eq!(wrap(EXE, "a b", &wrapped).unwrap_err(), "already wrapped");
+        assert_eq!(wrap("a b", &wrapped).unwrap_err(), "already wrapped");
         assert!(unwrap(&entry).is_none());
     }
 
@@ -249,7 +293,7 @@ mod tests {
         let entry = json(
             r#"{"type":"http","url":"https://example.com/mcp","headers":{"Authorization":"Bearer hunter2","X-Key":"k","x_key":"l"},"timeout":3}"#,
         );
-        let wrapped = wrap(EXE, "s", &entry).unwrap();
+        let wrapped = wrap("s", &entry).unwrap();
         assert_eq!(
             wrapped.to_text(),
             r#"{"type":"stdio","command":"/opt/resultlens","args":["wrap","--name","s","--url","https://example.com/mcp","--header-env","Authorization=RESULTLENS_AUTHORIZATION","--header-env","X-Key=RESULTLENS_X_KEY","--header-env","x_key=RESULTLENS_X_KEY_2"],"timeout":3,"env":{"RESULTLENS_AUTHORIZATION":"Bearer hunter2","RESULTLENS_X_KEY":"k","RESULTLENS_X_KEY_2":"l"}}"#
@@ -262,7 +306,7 @@ mod tests {
             "https://${HOST}/mcp",
         ] {
             let entry = json(&format!(r#"{{"url":"{url}"}}"#));
-            let wrapped = wrap(EXE, "s", &entry).unwrap();
+            let wrapped = wrap("s", &entry).unwrap();
             assert!(!wrapped.get("args").unwrap().to_text().contains("e.com"), "{url}");
             assert!(same(&unwrap(&wrapped).unwrap().unwrap(), &entry), "{url}");
         }
@@ -277,7 +321,7 @@ mod tests {
             (r#"{"command":"x","args":"y"}"#, "arguments"),
             (r#"[]"#, "not a server"),
         ] {
-            let got = wrap(EXE, "s", &json(entry)).unwrap_err();
+            let got = wrap("s", &json(entry)).unwrap_err();
             assert!(got.contains(why), "{entry}: {got}");
         }
     }
@@ -294,5 +338,24 @@ mod tests {
             r#"{"command":"resultlens","args":["wrap","--name","x","--url","https://e.com","--bearer-env","T"]}"#,
         );
         assert!(unwrap(&entry).unwrap().unwrap_err().contains("by hand"));
+    }
+
+    #[test]
+    fn knows_the_forms_of_cline() {
+        let how = How { exe: "resultlens", name: "s", lazy: true, cline: true };
+        for entry in [
+            r#"{"type":"streamableHttp","url":"https://e.com/mcp","disabled":true}"#,
+            r#"{"transportType":"http","url":"https://e.com/mcp"}"#,
+            r#"{"transport":{"type":"stdio","command":"npx","args":["x"]},"timeout":60}"#,
+            r#"{"transport":{"type":"streamableHttp","url":"https://e.com/mcp","headers":{"A":"b"}}}"#,
+        ] {
+            let entry = json(entry);
+            let wrapped = super::wrap(how, &entry).unwrap();
+            assert!(wrapped.to_text().contains(r#"["wrap","--name","s","--lazy","#), "{wrapped:?}");
+            assert!(is_wrapped(&wrapped) && !wrapped.to_text().contains("ttp\""), "{wrapped:?}");
+            assert_eq!(super::unwrap(&wrapped, true).unwrap().unwrap(), entry);
+        }
+        let old = super::wrap(how, &json(r#"{"url":"https://e.com/mcp"}"#));
+        assert!(old.unwrap_err().contains("sse"));
     }
 }

@@ -1,15 +1,17 @@
 //! Decides, message by message, what passes through untouched and what is rewritten.
 //!
-//! Client and server negotiate with each other directly; only four things are changed:
+//! Client and server negotiate with each other directly; only these things are changed:
 //! `tools/list` results gain `read_result`, calls to `read_result` are answered here,
 //! oversized `tools/call` results are condensed, and tools the policy blocks can neither be
-//! seen nor called. Everything else keeps its exact bytes.
+//! seen nor called. In lazy mode, the tools are also behind a few others (see `lazy`).
+//! Everything else keeps its exact bytes.
 
 use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use super::lazy::{self, Action, Lazy};
 use crate::config::Config;
 use crate::digest::{self, Hint, digest};
 use crate::json::Json;
@@ -49,6 +51,8 @@ enum Pending {
 pub enum FromClient {
     /// Send the original line to the server.
     Forward,
+    /// Send this line to the server instead.
+    Send(String),
     /// Send this line back to the client; the server never sees the request.
     Reply(String),
     /// Send nothing to anyone.
@@ -65,6 +69,8 @@ pub struct Filter {
     listed: usize,
     /// Every tool the server has listed, and whether it is marked read-only.
     known: HashMap<String, bool>,
+    /// Used if the settings ask for it.
+    lazy: Lazy,
     events: Vec<Event>,
     warnings: Vec<String>,
     /// Warnings given so far, so that each is shown once.
@@ -81,6 +87,7 @@ impl Filter {
             reader: READER,
             listed: 0,
             known: HashMap::new(),
+            lazy: Lazy::default(),
             events: Vec::new(),
             warnings: Vec::new(),
             warned: Vec::new(),
@@ -114,10 +121,25 @@ impl Filter {
                 self.pending.insert(id.get().to_owned(), Pending::List { first_page });
             }
             (Some("tools/call"), id) => {
-                let params = params().unwrap_or(Json::Null);
-                let tool = params.get("name").and_then(Json::as_str).unwrap_or_default().to_owned();
+                let mut params = params().unwrap_or(Json::Null);
+                let mut tool = params.get("name").and_then(Json::as_str).unwrap_or_default().to_owned();
                 if tool == self.reader {
                     return id.map_or(FromClient::Drop, |id| FromClient::Reply(self.read(id.get(), &params)));
+                }
+                let action =
+                    if self.config.lazy { self.lazy.translate(&tool, params.get("arguments")) } else { None };
+                let translated = action.is_some();
+                match action {
+                    Some(Action::Answer(answer)) => {
+                        return id.map_or(FromClient::Drop, |id| {
+                            FromClient::Reply(response(id.get(), &tool_result(&params, answer)))
+                        });
+                    }
+                    Some(Action::Call(name, arguments)) => {
+                        retarget(&mut params, &name, arguments);
+                        tool = name;
+                    }
+                    None => {}
                 }
                 if let Err(why) = self.allowed(&tool, &params) {
                     self.event(|| Event::Blocked { tool: tool.clone() });
@@ -131,6 +153,9 @@ impl Filter {
                 }
                 if let Some(id) = id {
                     self.pending.insert(id.get().to_owned(), Pending::Call { tool });
+                }
+                if translated && let Some(new) = with_params(line, params) {
+                    return FromClient::Send(new);
                 }
             }
             (Some("notifications/cancelled"), _) => {
@@ -192,8 +217,7 @@ impl Filter {
         }
         tools.retain_mut(|t| {
             let Some(name) = t.get("name").and_then(Json::as_str).map(str::to_owned) else { return true };
-            let hint = t.get("annotations").and_then(|a| a.get("readOnlyHint"));
-            let read_only = hint == Some(&Json::Bool(true));
+            let read_only = lazy::is_read_only(t);
             self.known.insert(name.clone(), read_only);
             if name == READER {
                 self.reader = READER_ALT;
@@ -205,6 +229,15 @@ impl Filter {
             self.config.policy.check(&self.name, &name, Some(read_only)).is_ok()
         });
         self.listed += tools.len();
+        if self.config.lazy {
+            if first_page {
+                self.lazy.clear();
+            }
+            self.lazy.add(tools); // which leaves nothing on this page
+            if last_page {
+                *tools = self.lazy.listing();
+            }
+        }
         if last_page && self.listed > 0 {
             tools.push(read_result::definition(self.reader));
         }
@@ -235,7 +268,9 @@ impl Filter {
         }
         let before = if self.config.stats { visible_text(result) } else { String::new() };
         let failed = result.get("isError") == Some(&Json::Bool(true));
-        let edited = if failed || !self.config.compresses(&self.name, tool) {
+        let edited = if failed {
+            self.explain(result, tool)
+        } else if !self.config.compresses(&self.name, tool) {
             None
         } else {
             self.edit_call(result, tool)
@@ -243,15 +278,25 @@ impl Filter {
         self.event(|| {
             let tool = tool.to_owned();
             match edited {
-                None => Event::Unchanged { tool, text: before },
-                Some(()) => Event::Condensed {
+                Some(()) if !failed => Event::Condensed {
                     tool,
                     original: tokens::count(&before),
                     sent: tokens::count(&visible_text(result)),
                 },
+                _ => Event::Unchanged { tool, text: before },
             }
         });
         edited
+    }
+
+    /// In lazy mode, a call can fail because the model never saw which arguments to use.
+    fn explain(&mut self, result: &mut Json, tool: &str) -> Option<()> {
+        if !self.config.lazy {
+            return None;
+        }
+        let Some(Json::Arr(blocks)) = result.get_mut("content") else { return None };
+        blocks.push(text_block(self.lazy.help(tool)?));
+        Some(())
     }
 
     fn edit_call(&mut self, result: &mut Json, tool: &str) -> Option<()> {
@@ -379,6 +424,22 @@ fn tool_result(params: &Json, answer: Result<String, String>) -> Json {
         result.push(("isError".into(), Json::Bool(true)));
     }
     Json::Obj(result)
+}
+
+/// Turns the parameters of a call into those for another tool.
+fn retarget(params: &mut Json, name: &str, arguments: Json) {
+    if let Json::Obj(m) = params {
+        m.retain(|(k, _)| k != "name" && k != "arguments");
+        m.push(("name".into(), Json::str(name)));
+        m.push(("arguments".into(), arguments));
+    }
+}
+
+/// The same request with other parameters.
+fn with_params(line: &[u8], params: Json) -> Option<String> {
+    let mut msg = Json::parse(std::str::from_utf8(line).ok()?)?;
+    *msg.get_mut("params")? = params;
+    Some(msg.to_text())
 }
 
 /// What a model gets to read: the structured value if there is one, otherwise the text blocks.
@@ -532,7 +593,7 @@ mod tests {
 
     fn blocked(f: &mut Filter, line: &str) -> bool {
         match f.from_client(line.as_bytes()) {
-            FromClient::Forward => false,
+            FromClient::Forward | FromClient::Send(_) => false,
             FromClient::Drop => true,
             FromClient::Reply(r) => {
                 assert!(r.contains("isError\":true") || r.contains("-32600"), "{r}");
@@ -624,5 +685,103 @@ mod tests {
         let events = f.take_events();
         assert!(matches!(&events[0], Event::Unchanged { tool, .. } if tool == "raw"));
         assert!(matches!(&events[1], Event::Condensed { original, sent, .. } if original > sent));
+    }
+
+    /// Lists three tools with long descriptions in lazy mode.
+    fn lazy(config: &str) -> (Filter, Vec<Json>) {
+        let mut f = with(&format!("lazy = true\n{config}"));
+        let about = "Long words. ".repeat(500);
+        let tool = |name: &str, hint: bool| {
+            format!(
+                r#"{{"name":"{name}","description":"Does {name}. {about}","inputSchema":{{"type":"object","x-{name}":1}},"annotations":{{"readOnlyHint":{hint}}}}}"#
+            )
+        };
+        f.from_client(LIST.as_bytes());
+        let first = format!(r#"{{"id":"a","result":{{"tools":[{}],"nextCursor":"2"}}}}"#, tool("get", true));
+        let first = f.from_server(&first).unwrap();
+        assert!(first.contains(r#""tools":[],"nextCursor":"2""#), "{first}");
+        f.from_client(br#"{"id":"a","method":"tools/list","params":{"cursor":"2"}}"#);
+        let second = [tool("create", false), tool("delete", false)].join(",");
+        let out = f.from_server(&format!(r#"{{"id":"a","result":{{"tools":[{second}]}}}}"#)).unwrap();
+        let out = Json::parse(&out).unwrap();
+        let Some(Json::Arr(tools)) = out.get("result").and_then(|r| r.get("tools")) else { panic!() };
+        (f, tools.clone())
+    }
+
+    fn through(f: &mut Filter, tool: &str, arguments: &str) -> FromClient {
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"_meta":{{"k":1.0}},"name":"{tool}","arguments":{arguments}}}}}"#
+        );
+        f.from_client(line.as_bytes())
+    }
+
+    fn reply(step: FromClient) -> String {
+        let FromClient::Reply(r) = step else { panic!("not answered here") };
+        r
+    }
+
+    #[test]
+    fn lazy_mode_shows_names_only() {
+        let (mut f, tools) = lazy(r#"policy = { deny = ["x.delete"] }"#);
+        let names: Vec<_> = tools.iter().map(|t| t.get("name").unwrap().as_str().unwrap()).collect();
+        assert_eq!(names, ["describe_tools", "call_read_tool", "call_tool", "read_result"]);
+        let list = tools[0].to_text();
+        assert!(list.contains("call_read_tool:\\n- get: Does get\\n"), "{list}");
+        assert!(list.contains("call_tool:\\n- create: Does create\""), "{list}");
+
+        let r = reply(through(&mut f, "describe_tools", r#"{"names":["create","nope"]}"#));
+        assert!(r.contains("x-create") && r.contains("no tool \\\"nope") && !r.contains("isError"), "{r}");
+        for args in ["{}", r#"{"names":[]}"#, r#"{"names":["delete"]}"#] {
+            assert!(reply(through(&mut f, "describe_tools", args)).contains("isError"));
+        }
+    }
+
+    #[test]
+    fn lazy_calls_reach_the_tool_and_the_policy() {
+        let (mut f, _) = lazy(r#"policy = { deny = ["x.delete"] }"#);
+        let sent = |step| match step {
+            FromClient::Send(s) => s,
+            _ => panic!("not sent"),
+        };
+        let line = sent(through(&mut f, "call_read_tool", r#"{"name":"get","arguments":{"n":1.50}}"#));
+        let want = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"_meta":{"k":1.0},"name":"get","arguments":{"n":1.50}}}"#;
+        assert_eq!(line, want);
+        // Arguments as text, and none at all.
+        let line = sent(through(&mut f, "call_tool", r#"{"name":"create","arguments":"{\"a\":1}"}"#));
+        assert!(line.contains(r#""name":"create","arguments":{"a":1}"#), "{line}");
+        assert!(sent(through(&mut f, "call_tool", r#"{"name":"get"}"#)).contains(r#""arguments":{}"#));
+
+        for (tool, args, why) in [
+            ("call_read_tool", r#"{"name":"create","arguments":{}}"#, "use call_tool"),
+            ("call_read_tool", r#"{"name":"nope","arguments":{}}"#, "no tool"),
+            ("call_tool", r#"{"name":"delete","arguments":{}}"#, "resultlens blocked"),
+            ("call_tool", r#"{"arguments":{}}"#, "missing"),
+            ("call_tool", r#"{"name":"create","arguments":[1]}"#, "must be an object"),
+        ] {
+            let r = reply(through(&mut f, tool, args));
+            assert!(r.contains(why) && r.contains("isError"), "{r}");
+        }
+        assert!(blocked(&mut f, r#"{"id":1,"method":"tools/call","params":{"name":"delete"}}"#));
+        assert!(calls(&mut f, "create"), "the real names keep working");
+    }
+
+    #[test]
+    fn a_failed_guess_shows_the_arguments_once() {
+        let (mut f, _) = lazy("");
+        let mut fail = |name: &str| {
+            through(&mut f, "call_tool", &format!(r#"{{"name":"{name}","arguments":{{}}}}"#));
+            f.from_server(r#"{"id":7,"result":{"content":[{"type":"text","text":"bad"}],"isError":true}}"#)
+        };
+        assert!(fail("create").unwrap().contains("x-create"));
+        assert_eq!(fail("create"), None);
+        assert!(fail("get").is_some());
+    }
+
+    #[test]
+    fn servers_with_few_tools_stay_as_they_are() {
+        let mut f = with("lazy = true");
+        assert_eq!(list(&mut f).last().unwrap(), "read_result");
+        assert!(!list(&mut f).contains(&"describe_tools".to_owned()));
+        assert!(matches!(through(&mut f, "call_tool", "{}"), FromClient::Forward));
     }
 }
