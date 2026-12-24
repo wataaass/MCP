@@ -234,11 +234,11 @@ README の先頭には、2番目の条件と比べた数字を載せる。1番�
 | M1 | `wrap` の素通し（stdio）。CI は3つの OS | 3つの版で直結と一致。終了時に子プロセスが残らない |
 | M2 | 要約、キャッシュ、`read_result` | 段1・2のベンチマークが CI で動く |
 | M3 | ポリシー、`stats` | 禁止ツールが一覧にも実行にも出ない |
-| M4 | `import` / `undo`、バイナリ配布 | 3クライアントで往復して元に戻る。**v0.1 公開** |
-| M5 | HTTP 接続（ヘッダー認証） | GitHub のリモート版で動く |
+| M4 | HTTP 接続（ヘッダー認証） | GitHub のリモート版で動く |
+| M5 | `import` / `undo`、バイナリ配布 | 3クライアントで往復して元に戻る。**v0.1 公開** |
 | M6 | `bundle` と検索 | **v0.2 公開**。段3の結果を README に載せる |
 
-HTTP と `bundle` を後に回すのは、`wrap` だけで主役の機能を試せるため。
+`bundle` を v0.2 に回すのは、`wrap` だけで主役の機能を試せるため。
 
 ```text
 src/
@@ -248,7 +248,7 @@ src/
   proxy/
     filter.rs      メッセージの書き換え（入出力なし）
     wrap.rs        stdio の行をそのまま流す
-    http.rs        M5
+    http.rs        M4
     bundle.rs      M6
   digest/          detect.rs, table.rs, outline.rs, text.rs
   store.rs         結果のキャッシュ
