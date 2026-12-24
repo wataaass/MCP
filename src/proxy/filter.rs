@@ -201,7 +201,7 @@ impl Filter {
 
     fn read(&mut self, request_id: &str, params: &Json) -> String {
         let answer = Args::parse(params.get("arguments")).and_then(|args| {
-            let root = self.store.get(&args.id).ok_or_else(|| {
+            let (root, already) = self.store.get(&args.id).ok_or_else(|| {
                 format!(
                     "no stored result {:?}: it expired, or the proxy was restarted. \
                      Results are kept in memory for up to an hour. Call the original tool again \
@@ -209,7 +209,7 @@ impl Filter {
                     args.id
                 )
             })?;
-            let text = read_result::read(&root, &args, &Hint { reader: self.reader, id: &args.id })?;
+            let text = read_result::read(&root, &args, &Hint { reader: self.reader, id: &args.id }, already)?;
             self.store.record_read(&args.id, tokens::count(&text));
             Ok(text)
         });
@@ -247,4 +247,97 @@ fn block_text(block: &Json) -> Option<&str> {
 /// Whether a text block only repeats the structured value.
 fn is_copy(block: &Json, structured: &Json) -> bool {
     block_text(block).and_then(Json::parse).is_some_and(|v| v == *structured)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIST: &str = r#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#;
+
+    fn call(f: &mut Filter, tool: &str, result: &str) -> Option<String> {
+        let req =
+            format!(r#"{{"id":7,"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#);
+        assert!(matches!(f.from_client(&req), FromClient::Forward));
+        f.from_server(&format!(r#"{{"id":7,"result":{result}}}"#))
+    }
+
+    fn rows(n: usize, space: &str) -> String {
+        let row = |i| format!(r#"{{"id":{i},{space}"name":"Item {i}",{space}"note":"some words here {i}"}}"#);
+        format!("[{}]", (0..n).map(row).collect::<Vec<_>>().join(&format!(",{space}")))
+    }
+
+    fn block(text: &str) -> String {
+        Json::Obj(vec![("content".into(), Json::Arr(vec![text_block(text.into())]))]).to_text()
+    }
+
+    #[test]
+    fn steps_aside_when_the_server_has_the_same_tool_name() {
+        let mut f = Filter::new("x", 100);
+        assert!(matches!(f.from_client(LIST), FromClient::Forward));
+        let out = f.from_server(r#"{"id":"a","result":{"tools":[{"name":"read_result"}]}}"#).unwrap();
+        assert!(out.contains(r#""name":"resultlens_read_result""#), "{out}");
+        assert!(call(&mut f, "read_result", &block("hi")).is_none(), "the server's own tool still works");
+        let out = call(&mut f, "t", &block(&rows(300, ""))).unwrap();
+        assert!(out.contains("next: resultlens_read_result("), "{out}");
+    }
+
+    #[test]
+    fn leaves_servers_without_tools_alone() {
+        let mut f = Filter::new("x", 100);
+        assert!(matches!(f.from_client(LIST), FromClient::Forward));
+        assert_eq!(
+            f.from_server(r#"{"id":"a","result":{"tools":[]}}"#).unwrap(),
+            r#"{"jsonrpc":"2.0","id":"a","result":{"tools":[]}}"#
+        );
+        assert!(matches!(f.from_client(LIST), FromClient::Forward));
+        assert!(f.from_server(r#"{"id":"a","error":{"code":-32601,"message":"no"}}"#).is_none());
+    }
+
+    #[test]
+    fn dropping_indentation_can_be_enough() {
+        let mut f = Filter::new("x", 1000);
+        let pretty = rows(40, "\n                    \t \t \t ");
+        assert!(tokens::count(&pretty) > 1000 && tokens::count(&rows(40, "")) < 1000);
+        let out = call(&mut f, "t", &block(&pretty)).unwrap();
+        assert_eq!(out, format!(r#"{{"jsonrpc":"2.0","id":7,"result":{}}}"#, block(&rows(40, ""))));
+    }
+
+    #[test]
+    fn plain_text_gets_a_higher_limit() {
+        let mut f = Filter::new("x", 1000);
+        let text = |n: usize| (0..n).map(|i| format!("line number {i}\n")).collect::<String>();
+        assert!(call(&mut f, "t", &block(&text(400))).is_none());
+        assert!(call(&mut f, "t", &block(&text(4000))).unwrap().contains("text, 4000 lines"));
+    }
+
+    #[test]
+    fn stops_condensing_a_tool_that_is_always_read_in_full() {
+        let mut f = Filter::new("x", 1000);
+        let data = block(&rows(300, ""));
+        for _ in 0..2 {
+            let out = call(&mut f, "t", &data).unwrap();
+            let id = out.split("id \\\"").nth(1).unwrap().split('\\').next().unwrap().to_owned();
+            for offset in (0..300).step_by(50) {
+                let req = format!(
+                    r#"{{"id":8,"method":"tools/call","params":{{"name":"read_result","arguments":{{"id":"{id}","offset":{offset}}}}}}}"#
+                );
+                assert!(matches!(f.from_client(&req), FromClient::Reply(r) if !r.contains("isError")));
+            }
+        }
+        assert!(call(&mut f, "t", &data).is_none());
+        assert!(call(&mut f, "other", &data).is_some());
+    }
+
+    #[test]
+    fn ignores_noise_and_forgets_cancelled_calls() {
+        let mut f = Filter::new("x", 100);
+        for line in ["", "not json", "[]", r#"[{"id":1,"method":"tools/call"}]"#, r#"{"id":1}"#] {
+            assert!(matches!(f.from_client(line), FromClient::Forward));
+            assert!(f.from_server(line).is_none());
+        }
+        let _ = f.from_client(r#"{"id":7,"method":"tools/call","params":{"name":"t"}}"#);
+        let _ = f.from_client(r#"{"method":"notifications/cancelled","params":{"requestId":7}}"#);
+        assert!(f.pending.is_empty());
+    }
 }

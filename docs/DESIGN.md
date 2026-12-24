@@ -1,8 +1,8 @@
-# 設計書（案）
+# 設計書
 
 MCP サーバーの巨大なレスポンスを手元で圧縮し、AI が必要な部分だけ取り直せるようにするローカルプロキシ。Rust の単一バイナリで、外部への送信はしない。
 
-名前は仮に `resultlens` とする。数値はすべて 2026-12-24 時点の調査と試作による。トークン数は `o200k_base` での推定で、Claude の実際の数とは異なる。
+数値はすべて 2026-12-24 時点の調査と試作による。トークン数は `o200k_base` での推定で、Claude の実際の数とは異なる。
 
 ## 1. 狙う範囲
 
@@ -65,14 +65,13 @@ bundle（任意）: 遅延読み込みのないクライアント向け。全サ
 |---|---|
 | 非同期・プロセス | `tokio`、`process-wrap`（子プロセスを木ごと終了）、`which`（Windows の `npx.cmd` 対策） |
 | MCP・HTTP | `rmcp`（TLS は `rustls` + `ring`） |
-| JSON | `serde_json`（`preserve_order`、`raw_value`） |
+| JSON | `serde_json`（`raw_value`）と自前の木構造（数値を元の文字列のまま持つ） |
 | CLI・設定 | `clap`、`toml`、`globset` |
 | トークン推定 | `tiktoken-rs` |
-| ログ | `tracing`（標準エラーのみ） |
 
 検索（BM25）と JSON パスは小さいので自前で書く。`tantivy` は用途に対して大きい。
 
-試作のバイナリは、HTTP 込み・`ring`・サイズ優先で 4.1 MB（Linux x64）。`tiktoken-rs` の辞書は含まないので、足した時点で測り直す。
+M2 時点のリリース版は 6.0 MB（Linux x64、HTTP なし）。大半は `tiktoken-rs` の辞書。
 
 ## 3. AI に見せるツール
 
@@ -87,7 +86,8 @@ bundle（任意）: 遅延読み込みのないクライアント向け。全サ
 | `offset` / `limit` | 整数 | 行の範囲。省略時は上限まで |
 
 - 引数はこの6つだけにする。式を書かせる条件検索は、誤用が増えるため入れない
-- 1回の返答は約 2,000 トークンまで。続きがあれば、次に呼ぶ引数をそのまま書いて返す
+- 1回の返答は約 2,000 トークンから。続けて読むほど、それまでに読んだ量と同じだけ増やす（最大 16,000）。固定だと、全文を読む場面で往復が増えて費用が膨らむため
+- 続きがあれば、次に呼ぶ引数をそのまま書いて返す
 - 存在しない `path` には、近い候補を返す
 - ID が期限切れなら、その旨だけ返す。元のツールは**自動で再実行しない**（書き込みが二重に走るため）
 
@@ -104,17 +104,18 @@ bundle（任意）: 遅延読み込みのないクライアント向け。全サ
 
 ### 要約の形
 
-GitHub の Issue 検索 30 件（37,700 トークン）を試作に通した結果の抜粋。`all rows` の行は追加予定の表示。
+GitHub の Issue 検索 30 件（37,700 トークン）を通した結果の抜粋。
 
 ```text
-[resultlens] 37.7k tokens -> digest. Full result: github-3
-$.items: 30 rows, 176 fields. table shows 10 fields
-all rows: state=open, locked=false
-id|number|title|user.login|...|updated_at|status.name
-7235622271|12134|Add MCP server: LumiYing MCP|yasuomang|...|2026-12-24T03:36:56Z|In progress
+[resultlens] This result was condensed from ~37.7k tokens. Full copy: id "github-qkd3". ...
+$: total_count=541093; incomplete_results=false; search_type="lexical"
+$.items: 30 rows, 178 fields. Showing 10 fields.
+Same in all rows: state=open, locked=false, ...
+#|id|number|title|user.login|labels[*].name|...|updated_at
+1|7235622271|12134|Add MCP server: LumiYing MCP (lumiying/mcp)|...
 ...
-other fields: url, user.*(17), labels, body, milestone.*(35), ...
-shown 23/30 rows. next: read_result(id="github-3", path="$.items", offset=23)
+Other fields: url, user.*(17), body, milestone.*(35), ...
+Rows 23-29 not shown. next: read_result({"id":"github-qkd3","path":"$.items","fields":[...],"offset":23})
 ```
 
 ## 4. アルゴリズム
@@ -230,9 +231,9 @@ README の先頭には、2番目の条件と比べた数字を載せる。1番�
 
 | 段階 | 内容 | 完了の条件 |
 |---|---|---|
-| M0 | 実クライアントが `structuredContent` と本文のどちらを読むか確かめる | Claude Code で結果を記録 |
-| M1 | `wrap` の素通し（stdio）。CI は3つの OS | 3つの版で直結と一致。終了時に子プロセスが残らない |
-| M2 | 要約、キャッシュ、`read_result` | 段1・2のベンチマークが CI で動く |
+| M0 ✓ | 実クライアントが `structuredContent` と本文のどちらを読むか確かめる | Claude Code で結果を記録 |
+| M1 ✓ | `wrap` の素通し（stdio）。CI は3つの OS | 3つの版で直結と一致。終了時に子プロセスが残らない |
+| M2 ✓ | 要約、キャッシュ、`read_result` | 段1・2のベンチマークが CI で動く |
 | M3 | ポリシー、`stats` | 禁止ツールが一覧にも実行にも出ない |
 | M4 | HTTP 接続（ヘッダー認証） | GitHub のリモート版で動く |
 | M5 | `import` / `undo`、バイナリ配布 | 3クライアントで往復して元に戻る。**v0.1 公開** |
@@ -259,16 +260,19 @@ tests/             試験用サーバー、3つの版との一致
 bench/             fixtures/, scenarios/, agent/
 ```
 
-## 8. まだ確かめていないこと
+## 8. 確かめたことと、まだのこと
 
-- 実際のクライアントでの動作（試作は台本による JSON-RPC のみ）。M0 で確かめる
-- macOS と Windows での動作
+確かめたこと:
+
+- Claude Code 2.1.358 は、`structuredContent` があれば本文を無視する。`outputSchema` の有無は関係ない
+- Claude Code（Haiku）が、要約を見て自分で `read_result` を呼び、2問とも正しく答えた。少数の動作確認で、成功率の計測ではない
+
+まだのこと:
+
+- Claude Code 以外のクライアントでの動作
 - 実在のリモート MCP サーバーへの接続、SSE の応答
-- 要約だけを見た AI が、欠けた情報に気づいて取り直せるか。段3で測る
+- 要約だけを見た AI が、欠けた情報に気づいて取り直せる割合。段3で測る
 
 ## 9. 承認待ちの項目
 
-1. 標準の形を `wrap` にし、`bundle` は v0.2 に回す
-2. `wrap` の stdio は `rmcp` を使わず自前で書く
-3. 名前を `resultlens` にする（crates.io と npm は空き、GitHub に同名は見つからず）
-4. ライセンスを MIT と Apache-2.0 の両方にする（Rust の慣例）
+1. ライセンスを MIT と Apache-2.0 の両方にする（Rust の慣例）

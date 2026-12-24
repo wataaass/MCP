@@ -121,3 +121,6 @@ fn main_rows(root: &Json) -> Option<(String, &Json)> {
     }
     best.map(|(p, v, _)| (p, v))
 }
+
+#[cfg(test)]
+mod tests;

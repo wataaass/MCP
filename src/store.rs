@@ -64,9 +64,10 @@ impl Store {
         self.evict();
     }
 
-    pub fn get(&mut self, id: &str) -> Option<Arc<Json>> {
+    /// The value, and how many tokens of it were read so far.
+    pub fn get(&mut self, id: &str) -> Option<(Arc<Json>, usize)> {
         self.evict();
-        self.entries.iter().find(|e| e.id == id).map(|e| e.value.clone())
+        self.entries.iter().find(|e| e.id == id).map(|e| (e.value.clone(), e.read))
     }
 
     /// Records that `tokens` of a result were sent back to the model.

@@ -49,15 +49,18 @@ fn describe<'a>(path: &str, v: &'a Json, queue: &mut VecDeque<(String, &'a Json)
         Json::Obj(m) => {
             let mut parts = Vec::new();
             for (k, v) in m {
-                let long = matches!(v, Json::Str(s) if s.len() > 200);
-                if v.is_blank() || (v.is_scalar() && !long) {
-                    parts.push(format!("{k}={}", cut(&v.to_text(), 80)));
-                } else {
-                    parts.push(format!("{k}=<see {}>", join(path, k)));
-                    queue.push_back((join(path, k), v));
-                }
+                parts.push(match v {
+                    Json::Obj(m) if !m.is_empty() => format!("{k}: {{{} keys}}", m.len()),
+                    Json::Arr(a) if !a.is_empty() => format!("{k}: [{} items]", a.len()),
+                    Json::Str(s) if s.len() > 200 => format!("{k}: long text"),
+                    v => {
+                        parts.push(format!("{k}={}", cut(&v.to_text(), 80)));
+                        continue;
+                    }
+                });
+                queue.push_back((join(path, k), v));
             }
-            format!("{path}: {{{}}}", cut(&parts.join("; "), 1500))
+            format!("{path}: {}", cut(&parts.join("; "), 1500))
         }
         Json::Str(s) => {
             let start = Cell::One(v).render(100);

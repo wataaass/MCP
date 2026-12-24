@@ -6,8 +6,10 @@ use crate::path;
 use crate::table::{Cell, Rows, cut, lookup};
 use crate::tokens;
 
-/// Upper bound for one answer, in tokens.
+/// Upper bound for one answer, in tokens. Paging on raises it up to `MAX_BUDGET`, because every
+/// extra round trip makes the model process the whole conversation again.
 const BUDGET: usize = 2000;
+const MAX_BUDGET: usize = 16_000;
 /// A single table cell never takes more characters than this.
 const CELL_MAX: usize = 2000;
 
@@ -25,7 +27,7 @@ pub struct Args {
 pub fn definition(name: &str) -> Json {
     let text = r#"{
         "name": "",
-        "description": "Read more of a tool result that was condensed. Condensed results start with [resultlens] and give an id. Each answer holds at most about 2000 tokens and tells you how to continue. Prefer `fields` or `search` over reading everything.",
+        "description": "Read more of a tool result that was condensed. Condensed results start with [resultlens] and give an id. An answer holds about 2000 tokens, more as you page on, and tells you how to continue. Prefer `fields` or `search` over reading everything.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -82,8 +84,9 @@ impl Args {
     }
 }
 
-/// Answers a call on the stored value `root`.
-pub fn read(root: &Json, args: &Args, hint: &Hint) -> Result<String, String> {
+/// Answers a call on the stored value `root`, of which `already` tokens have been read before.
+pub fn read(root: &Json, args: &Args, hint: &Hint, already: usize) -> Result<String, String> {
+    let budget = if args.offset > 0 { already.clamp(BUDGET, MAX_BUDGET) } else { BUDGET };
     let segs = path::parse(&args.path)?;
     let found = path::select(root, &segs).map_err(|m| missing(&args.path, &m))?;
     let collected;
@@ -95,7 +98,7 @@ pub fn read(root: &Json, args: &Args, hint: &Hint) -> Result<String, String> {
         found[0]
     };
     let path = if args.path.trim().is_empty() { "$" } else { args.path.trim() };
-    let page = Page { args, hint, path };
+    let page = Page { args, hint, path, budget };
 
     match target {
         Json::Str(s) => {
@@ -152,6 +155,7 @@ struct Page<'a> {
     args: &'a Args,
     hint: &'a Hint<'a>,
     path: &'a str,
+    budget: usize,
 }
 
 impl Page<'_> {
@@ -227,7 +231,7 @@ impl Page<'_> {
         while at < end {
             let line = show(keep[at]) + "\n";
             used += tokens::count(&line);
-            if used > BUDGET && at > start {
+            if used > self.budget && at > start {
                 break;
             }
             body += &line;
@@ -291,5 +295,137 @@ fn contents(v: &Json) -> String {
         }
         Json::Arr(a) => format!("That level is an array of {} items; use [N] or [*]", a.len()),
         v => format!("That level is a plain value: {}", cut(&v.to_text(), 80)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HINT: Hint = Hint { reader: "read_result", id: "r1" };
+
+    fn ask(root: &Json, args: &str) -> Result<String, String> {
+        read(root, &Args::parse(Json::parse(args).as_ref())?, &HINT, 0)
+    }
+
+    fn table(n: usize) -> Json {
+        let rows: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    r#"{{"id":{i},"name":"Item {i}","tags":[{{"name":"t{}"}}],"note":"{}"}}"#,
+                    i % 3,
+                    "x y ".repeat(20)
+                )
+            })
+            .collect();
+        Json::parse(&format!(r#"{{"items":[{}],"info":{{"a":{{"b":"Needle"}}}}}}"#, rows.join(","))).unwrap()
+    }
+
+    /// Follows `next:` until the end and returns every answer.
+    fn follow(root: &Json, first: &str) -> Vec<String> {
+        let mut out = vec![ask(root, first).unwrap()];
+        while let Some((_, call)) = out.last().unwrap().split_once("\nnext: read_result(") {
+            let args = call.strip_suffix(')').unwrap().to_owned();
+            out.push(ask(root, &args).unwrap());
+            assert!(out.len() < 1000, "paging never ends");
+        }
+        out
+    }
+
+    #[test]
+    fn paging_visits_every_row_once_within_budget() {
+        let t = table(500);
+        for args in [
+            r#"{"id":"r1","path":"$.items"}"#,
+            r#"{"id":"r1","path":"$.items","fields":["id","name"],"limit":7}"#,
+        ] {
+            let pages = follow(&t, args);
+            let mut seen = Vec::new();
+            for p in &pages {
+                assert!(tokens::count(p) < BUDGET + 200, "{}", tokens::count(p));
+                let label = |l: &str| l.split([':', '|']).next().and_then(|n| n.parse::<usize>().ok());
+                seen.extend(p.lines().filter_map(label));
+            }
+            assert_eq!(seen, (0..500).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn pages_grow_while_paging_on() {
+        let t = table(500);
+        let size = |args: &str, already| {
+            let args = Args::parse(Json::parse(args).as_ref()).unwrap();
+            tokens::count(&read(&t, &args, &HINT, already).unwrap())
+        };
+        let next = r#"{"id":"r1","path":"$.items","offset":5}"#;
+        assert!(size(next, 500) < 2200);
+        assert!((5000..6200).contains(&size(next, 6000)));
+        assert!(size(next, 90_000) < 16_200);
+        assert!(size(r#"{"id":"r1","path":"$.items"}"#, 90_000) < 2200, "a new read starts small");
+    }
+
+    #[test]
+    fn paging_text_loses_nothing() {
+        let text = format!("start\n\n{}\n{}end", "long line ".repeat(3000), "日本語の行\n".repeat(800));
+        let pages = follow(&Json::str(&text), r#"{"id":"r1"}"#);
+        let mut got = String::new();
+        for l in pages.iter().flat_map(|p| p.lines()) {
+            if let Some((n, rest)) = l.split_once(": ")
+                && n.parse::<usize>().is_ok()
+            {
+                got += rest;
+            }
+        }
+        assert_eq!(got, text.replace('\n', ""));
+    }
+
+    #[test]
+    fn selects_fields_and_searches() {
+        let t = table(30);
+        let r = ask(&t, r#"{"id":"r1","path":"$.items","search":"item 2","fields":["name","tags[*].name"]}"#)
+            .unwrap();
+        assert!(r.starts_with("$.items: rows 0-10 of 11 matching \"item 2\" (of 30)\n#|name|tags[*].name\n2|Item 2|[t2]\n20|"), "{r}");
+        assert_eq!(
+            ask(&t, r#"{"id":"r1","search":"needle"}"#).unwrap(),
+            "$: values 0-0 of 1 matching \"needle\" (of 121)\n$.info.a.b = Needle\n(end)"
+        );
+        assert_eq!(
+            ask(&t, r#"{"id":"r1","path":"$.info","fields":["a.b"]}"#).unwrap(),
+            r#"{"a.b":"Needle"}"#
+        );
+        assert_eq!(ask(&t, r#"{"id":"r1","path":"$.items[-1].id"}"#).unwrap(), "29");
+        let r = ask(&t, r#"{"id":"r1","path":"$.items[*].name","offset":28}"#).unwrap();
+        assert!(r.contains("matches 28-29 of 30") && r.contains("29: \"Item 29\""), "{r}");
+        let r = ask(&t, r#"{"id":"r1","path":"$.items","offset":99}"#).unwrap();
+        assert!(r.contains("none of 30"), "{r}");
+    }
+
+    #[test]
+    fn a_huge_row_still_makes_progress() {
+        let big = "word ".repeat(20_000);
+        let v =
+            Json::parse(&format!(r#"[{{"id":1,"body":"{big}"}},{{"id":2,"body":"s"}},{{"id":3}}]"#)).unwrap();
+        let pages = follow(&v, r#"{"id":"r1"}"#);
+        assert!(pages[0].contains("$[0].body: text"), "{}", pages[0]);
+        assert!(pages.last().unwrap().contains(r#"2: {"id":3}"#));
+        let r = ask(&v, r#"{"id":"r1","fields":["body"]}"#).unwrap();
+        assert!(r.contains("…(+98000)"), "{r}");
+    }
+
+    #[test]
+    fn explains_mistakes() {
+        let t = table(3);
+        for (args, want) in [
+            (r#"{"path":"$"}"#, "missing required argument: id"),
+            (r#"{"id":"r1","filter":"x"}"#, "unknown argument filter"),
+            (r#"{"id":"r1","offset":-1}"#, "offset must be a non-negative integer"),
+            (r#"{"id":"r1","path":"$.item"}"#, "Available keys: items, info"),
+            (r#"{"id":"r1","path":"$.items.name"}"#, "use [N] or [*]"),
+            (r#"{"id":"r1","path":"$.items","fields":["nam"]}"#, "Available keys: id, name, tags, note"),
+        ] {
+            let e = ask(&t, args).unwrap_err();
+            assert!(e.contains(want), "{args}: {e}");
+        }
+        assert!(ask(&t, r#"{"id":"r1","path":"$.items","limit":"2"}"#).unwrap().contains("rows 0-1 of 3"));
     }
 }

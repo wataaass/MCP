@@ -44,7 +44,13 @@ pub fn digest(root: &Json, path: &str, rows: &Rows, hint: &Hint, budget: usize) 
     }
     out += &rest;
     if shown < n {
-        out += &format!("Rows {shown}-{} not shown. next: {}", n - 1, hint.from(path, shown));
+        // Without `fields` the next page would hold whole rows, which costs far more.
+        let fields = Json::Arr(picked.iter().map(|&c| Json::str(&cols.names[c])).collect());
+        out += &format!(
+            "Rows {shown}-{} not shown. next: {}",
+            n - 1,
+            hint.call(path, vec![("fields", fields), ("offset", Json::Num(shown.to_string()))])
+        );
     } else {
         out += "All rows shown.";
     }
@@ -158,9 +164,15 @@ fn score(name: &str, cells: &[Cell]) -> f64 {
     let entropy = -counts.iter().map(|k| k / n * (k / n).ln()).sum::<f64>();
     let spread = if n > 1.0 { entropy / n.ln() } else { 1.0 };
     let length = texts.iter().map(|t| t.chars().count()).sum::<usize>() as f64 / n;
-    let telling = words(name).last().is_some_and(|w| TELLING.contains(&w.as_str()));
-    let depth = name.matches('.').count() as f64;
-    f64::from(u8::from(telling)) * 1.5 + filled + 0.5 * spread - 0.6 * depth - length / 120.0
+    let depth = name.replace("[*].", "").matches('.').count() as f64;
+    let last = words(name).pop().unwrap_or_default();
+    // `user.id` adds little next to `user.login`.
+    let bonus = match last.as_str() {
+        "id" if depth > 0.0 => -0.5,
+        w if TELLING.contains(&w) => 1.5,
+        _ => 0.0,
+    };
+    bonus + filled + 0.5 * spread - 0.6 * depth - length / 120.0
 }
 
 fn link(c: &Cell) -> bool {

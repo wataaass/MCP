@@ -105,7 +105,7 @@ pub struct Columns<'a> {
     pub cells: Vec<Vec<Cell<'a>>>,
 }
 
-const LABEL_KEYS: [&str; 5] = ["name", "login", "title", "key", "displayName"];
+const LABEL_KEYS: [&str; 6] = ["name", "login", "title", "key", "displayName", "plain_text"];
 
 impl<'a> Columns<'a> {
     pub fn of(rows: &Rows<'a>) -> Columns<'a> {
