@@ -23,7 +23,7 @@ fn main() {
         let _child = std::process::Command::new(&args[0])
             .args(["--linger", &file])
             .stdin(null())
-            .stdout(null())
+            .stdout(std::process::Stdio::inherit()) // keeps the pipe open after the server exits
             .stderr(null())
             .spawn()
             .expect("grandchild starts");

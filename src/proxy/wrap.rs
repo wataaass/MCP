@@ -14,6 +14,8 @@ use super::filter::{Filter, FromClient};
 
 /// How long the server may take to exit after its input closes.
 const GRACE: Duration = Duration::from_secs(3);
+/// How long to keep relaying output once the server has exited.
+const DRAIN: Duration = Duration::from_millis(500);
 
 /// Returns the exit code to use.
 pub async fn run(program: OsString, args: Vec<OsString>, filter: Filter) -> Result<i32> {
@@ -39,25 +41,34 @@ pub async fn run(program: OsString, args: Vec<OsString>, filter: Filter) -> Resu
     let mut up = tokio::spawn(client_to_server(child_in, filter.clone(), to_client.clone()));
     let mut down = tokio::spawn(server_to_client(child_out, filter, to_client));
 
+    let mut server = child.inner_mut().wait(); // the outer `wait` also waits for descendants
+    let mut status = None;
+    let mut drained = false;
     let server_ended = tokio::select! {
-        _ = &mut up => false,       // the client closed our input, which closes the server's
-        _ = &mut down => true,
+        _ = &mut up => false, // the client closed our input, which closes the server's
+        _ = &mut down => { drained = true; true }
+        s = &mut server => { status = Some(s); true }
         () = stop_signal() => false,
     };
     if !server_ended {
         // Close the server's input, then let it finish answers that are still in flight.
         up.abort();
-        let _ = tokio::time::timeout(GRACE, &mut down).await;
     }
-    // The outer `wait` would also wait for whatever the server left running.
-    let status = tokio::time::timeout(GRACE, child.inner_mut().wait()).await;
+    if status.is_none() {
+        status = tokio::time::timeout(GRACE, &mut server).await.ok();
+    }
+    drop(server);
+    // A descendant can hold the output open after the server is gone, so do not wait for its end.
+    if !drained {
+        let _ = tokio::time::timeout(DRAIN, &mut down).await;
+    }
     // Ends the server if it is still there, and its descendants.
     let _ = child.start_kill();
     up.abort();
     down.abort();
     let _ = tokio::time::timeout(GRACE, writer).await;
     Ok(match status {
-        Ok(Ok(s)) if server_ended => s.code().unwrap_or(1),
+        Some(Ok(s)) if server_ended => s.code().unwrap_or(1),
         _ => 0,
     })
 }

@@ -215,6 +215,13 @@ fn no_process_left_after_input_closes() {
     leaves_nothing_behind("eof", |s| s.input = None);
 }
 
+#[test]
+fn no_process_left_after_the_server_quits() {
+    leaves_nothing_behind("quit", |s| {
+        s.send(&json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "quit"}}));
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn no_process_left_after_sigterm() {
