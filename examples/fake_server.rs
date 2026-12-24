@@ -283,7 +283,13 @@ fn claude(args: &[String]) {
     let [_, verb, "-s", scope, name, ..] = args[..] else { panic!("{args:?}") };
     let place = match scope {
         "user" => &mut root,
-        _ => &mut root["projects"][std::env::current_dir().unwrap().to_str().unwrap()],
+        _ => {
+            // The same folder can be written in several ways, above all on Windows.
+            let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let projects = root["projects"].as_object_mut().unwrap();
+            let is_here = |dir: &str| std::fs::canonicalize(dir).is_ok_and(|d| d == here);
+            projects.iter_mut().find(|(dir, _)| is_here(dir)).expect("a known project").1
+        }
     };
     let servers = place["mcpServers"].as_object_mut().unwrap();
     let fail = |why: &str| {

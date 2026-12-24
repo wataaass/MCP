@@ -12,10 +12,7 @@ struct Home(TempDir);
 
 impl Home {
     fn new(name: &str) -> Home {
-        // Links in the path would make the project folder look different to `claude`.
-        let dir = TempDir::new(name);
-        let home = Home(TempDir(std::fs::canonicalize(&dir.0).unwrap()));
-        std::mem::forget(dir);
+        let home = Home(TempDir::new(name));
         let bin = home.path("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::copy(fake(), bin.join(format!("claude{}", std::env::consts::EXE_SUFFIX))).unwrap();
