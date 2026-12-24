@@ -70,16 +70,16 @@ impl Store {
         self.entries.iter().find(|e| e.id == id).map(|e| (e.value.clone(), e.read))
     }
 
-    /// Records that `tokens` of a result were sent back to the model.
-    pub fn record_read(&mut self, id: &str, tokens: usize) {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
-            let limit = e.tokens as f64 * FULL_READ;
-            let before = e.read as f64;
-            e.read += tokens;
-            if before < limit && e.read as f64 >= limit {
-                *self.full_reads.entry(e.tool.clone()).or_default() += 1;
-            }
+    /// Records that `tokens` of a result were sent back to the model. Returns the tool it came from.
+    pub fn record_read(&mut self, id: &str, tokens: usize) -> Option<String> {
+        let e = self.entries.iter_mut().find(|e| e.id == id)?;
+        let limit = e.tokens as f64 * FULL_READ;
+        let before = e.read as f64;
+        e.read += tokens;
+        if before < limit && e.read as f64 >= limit {
+            *self.full_reads.entry(e.tool.clone()).or_default() += 1;
         }
+        Some(e.tool.clone())
     }
 
     /// Condensing costs more than it saves when the model keeps reading everything back.

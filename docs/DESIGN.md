@@ -66,10 +66,10 @@ bundle（任意）: 遅延読み込みのないクライアント向け。全サ
 | 非同期・プロセス | `tokio`、`process-wrap`（子プロセスを木ごと終了）、`which`（Windows の `npx.cmd` 対策） |
 | MCP・HTTP | `rmcp`（TLS は `rustls` + `ring`） |
 | JSON | `serde_json`（`raw_value`）と自前の木構造（数値を元の文字列のまま持つ） |
-| CLI・設定 | `clap`、`toml`、`globset` |
+| CLI・設定 | `clap`、`toml` |
 | トークン推定 | `tiktoken-rs` |
 
-検索（BM25）と JSON パスは小さいので自前で書く。`tantivy` は用途に対して大きい。
+検索（BM25）、JSON パス、`*` の照合は小さいので自前で書く。`tantivy` は用途に対して大きい。
 
 M2 時点のリリース版は 6.0 MB（Linux x64、HTTP なし）。大半は `tiktoken-rs` の辞書。
 
@@ -206,9 +206,16 @@ compress = false
 
 優先順位は `deny`、`allow`、`read_only` の順。`read_only` では、読み取り専用と宣言していないツールをすべて止める。ただし宣言はサーバーの自己申告なので、これは誤操作を防ぐもので、悪意あるサーバーから守るものではない。README にも明記する。
 
+迷う場面では、すべて止める側に倒す。
+
+- 設定に知らない項目や、`サーバー名.ツール名` の形でないルールがあれば起動しない
+- `read_only` では、一覧でまだ見ていないツールも止める
+- ポリシーがあるときは、JSON-RPC のバッチ、壊れたメッセージ、名前が重複した呼び出しを受け付けない（中身を取り違えて素通ししないため）
+- どのツールにも一致しないルールは、標準エラーに警告を出す
+
 ## 6. 計測
 
-`stats` はツール名と前後のトークン数だけを手元に記録する。引数や中身は残さず、`--no-stats` で止められる。
+`stats` は時刻、サーバー名、ツール名、前後のトークン数だけを手元に記録する。引数や中身は残さず、`--no-stats` で止められる。数えて書く処理は別スレッドで行い、応答を遅らせない。ファイルは 5 MB を超えたら1世代だけ残して作り直す。
 
 ベンチマークは3段に分ける。
 
@@ -234,7 +241,7 @@ README の先頭には、2番目の条件と比べた数字を載せる。1番�
 | M0 ✓ | 実クライアントが `structuredContent` と本文のどちらを読むか確かめる | Claude Code で結果を記録 |
 | M1 ✓ | `wrap` の素通し（stdio）。CI は3つの OS | 3つの版で直結と一致。終了時に子プロセスが残らない |
 | M2 ✓ | 要約、キャッシュ、`read_result` | 段1・2のベンチマークが CI で動く |
-| M3 | ポリシー、`stats` | 禁止ツールが一覧にも実行にも出ない |
+| M3 ✓ | ポリシー、`stats` | 禁止ツールが一覧にも実行にも出ない |
 | M4 | HTTP 接続（ヘッダー認証） | GitHub のリモート版で動く |
 | M5 | `import` / `undo`、バイナリ配布 | 3クライアントで往復して元に戻る。**v0.1 公開** |
 | M6 | `bundle` と検索 | **v0.2 公開**。段3の結果を README に載せる |
@@ -255,7 +262,7 @@ src/
   store.rs         結果のキャッシュ
   read_result.rs   path, fields, search
   search.rs        BM25（M6）
-  policy.rs / config.rs / tokens.rs / stats.rs
+  policy.rs / config.rs / tokens.rs / stats.rs / json.rs / path.rs / table.rs
 tests/             試験用サーバー、3つの版との一致
 bench/             fixtures/, scenarios/, agent/
 ```

@@ -23,10 +23,38 @@ MCP の設定で、元のコマンドの前に `resultlens wrap --name 名前 --
 }
 ```
 
-ツール名は変わらないので、`mcp__github__...` の許可・拒否ルールはそのまま効く。約 4,000 トークンを超えた応答だけが要約に変わり、AI は追加された `read_result` で続きを読む。しきい値は `--threshold` で変えられる。
+ツール名は変わらないので、`mcp__github__...` の許可・拒否ルールはそのまま効く。約 4,000 トークンを超えた応答だけが要約に変わり、AI は追加された `read_result` で続きを読む。`--name` には設定と同じサーバー名を書く。
 
 - 元の結果はメモリにだけ、最大1時間・合計約 64 MB まで置く。ディスクには書かない
 - エラー、画像、小さな応答には手を加えない
+
+### 設定（任意）
+
+`~/.config/resultlens/config.toml`（Windows は `%APPDATA%\resultlens\config.toml`）に書く。全サーバー共通で、書き間違いがあれば起動しない。
+
+```toml
+threshold_tokens = 4000            # これを超えた応答を要約する
+
+[policy]
+read_only = true                   # 読み取り専用と宣言されたツールだけを使わせる
+allow = ["github.create_issue"]    # read_only の例外
+deny  = ["github.delete_*"]        # 常に禁止。allow より優先
+
+[tools."github.get_file_contents"]
+compress = false                   # このツールは要約しない
+```
+
+ルールは `サーバー名.ツール名` で書き、`*` が使える。1つのサーバーだけなら、`wrap` に `--read-only` を付けてもよい。
+
+禁止したツールは AI から見えず、呼んでも実行されない。ただし、これは誤操作を防ぐもので、悪意あるサーバーからは守れない。読み取り専用かどうかはサーバーの自己申告で、プロンプトやリソースは対象外。
+
+### 削減量を見る
+
+```bash
+resultlens stats --days 7
+```
+
+記録するのは、時刻、サーバー名、ツール名、トークン数だけ。引数や結果は残さない。`wrap` に `--no-stats` を付けるか、設定に `stats = false` と書けば止まる。
 
 ## 効果
 

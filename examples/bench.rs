@@ -3,7 +3,8 @@
 //!
 //! `cargo run --release --example bench` prints docs/BENCHMARK.md; `-- --check` compares it.
 
-use resultlens::proxy::filter::{DEFAULT_THRESHOLD, Filter, FromClient};
+use resultlens::config::Config;
+use resultlens::proxy::filter::{Filter, FromClient};
 use resultlens::tokens;
 use serde_json::{Value, json};
 
@@ -51,7 +52,7 @@ fn main() {
 }
 
 fn run(case: Case) -> Row {
-    let mut filter = Filter::new("demo", DEFAULT_THRESHOLD);
+    let mut filter = Filter::new("demo", Config::default());
     let call = |tool: &str, args: &Value| {
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})
             .to_string()
@@ -61,7 +62,7 @@ fn run(case: Case) -> Row {
         assert_ne!(v["result"]["isError"], true, "{}: {line}", case.name);
         v["result"]["content"][0]["text"].as_str().unwrap().to_owned()
     };
-    assert!(matches!(filter.from_client(&call("tool", &json!({}))), FromClient::Forward));
+    assert!(matches!(filter.from_client(call("tool", &json!({})).as_bytes()), FromClient::Forward));
     let reply =
         json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": case.data}]}});
     let first = filter.from_server(&reply.to_string()).map_or_else(|| case.data.clone(), |l| text(&l));
@@ -82,7 +83,7 @@ fn run(case: Case) -> Row {
         };
         args["id"] = json!(id);
         loop {
-            let FromClient::Reply(line) = filter.from_client(&call("read_result", &args)) else {
+            let FromClient::Reply(line) = filter.from_client(call("read_result", &args).as_bytes()) else {
                 panic!("read_result was forwarded")
             };
             let answer = text(&line);
