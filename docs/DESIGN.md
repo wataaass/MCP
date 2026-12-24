@@ -311,5 +311,5 @@ bench/             fixtures/, scenarios/, agent/
 - リポジトリ名を `resultlens` に変え、既定ブランチを `main` にする（本人が GitHub の設定で行う）
 - GitHub のリモート版に、本物のトークンでつなぐ
 - `import` と `undo` を、手元の Claude Code、Claude Desktop、Grok Build で試す
-- 実行ファイルに含まれる crate のライセンス表記を添える
+- `licenses/rust-standard-library.html` を、ビルドに使う Rust のものと入れ替える（[手順](../licenses/README.md)）
 - 版を `0.1.0` にして、タグを打つ（本人の指示があるまで打たない）

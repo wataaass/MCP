@@ -5,3 +5,4 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo run --locked --example bench -- --check
+cargo run --locked --example licenses -- --check

@@ -22,3 +22,4 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo run --locked --example bench -- --check
+      - run: cargo run --locked --example licenses -- --check
