@@ -2,66 +2,10 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::Stdio;
 
-use common::{Session, TempDir, VERSIONS, fake, id_in, text};
+use common::{Server, Session, TempDir, VERSIONS, id_in, text};
 use serde_json::{Value, json};
-
-/// Stops the server at the end of the test.
-struct Server {
-    child: Child,
-    log: BufReader<ChildStdout>,
-    port: String,
-}
-
-impl Server {
-    fn start(token: Option<&str>) -> Server {
-        let mut cmd = Command::new(fake());
-        cmd.arg("--http").stdout(Stdio::piped());
-        if let Some(t) = token {
-            cmd.env("FAKE_TOKEN", t);
-        }
-        let mut child = cmd.spawn().unwrap();
-        let log = BufReader::new(child.stdout.take().unwrap());
-        let mut server = Server { child, log, port: String::new() };
-        server.port = server.event();
-        server
-    }
-
-    fn event(&mut self) -> String {
-        let mut line = String::new();
-        self.log.read_line(&mut line).unwrap();
-        line.trim().to_owned()
-    }
-
-    /// Reads events up to this one; the test hangs if it never comes.
-    fn expect(&mut self, event: &str) {
-        while self.event() != event {}
-    }
-
-    fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/mcp", self.port)
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let dir = TempDir::nowhere();
-        let mut cmd = dir.proxy(&["wrap", "--name", "fake", "--no-stats", "--url"]);
-        cmd.arg(self.url()).args(args).env("NO_PROXY", "127.0.0.1");
-        cmd
-    }
-
-    fn session(&self, version: &'static str) -> Session {
-        Session::start(self.command(&[]), version)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn error(line: &str) -> String {
     let msg: Value = serde_json::from_str(line).unwrap();

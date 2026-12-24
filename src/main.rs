@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use resultlens::clients::{self, Client, Request};
 use resultlens::config::{Config, state_dir};
 use resultlens::proxy::filter::Filter;
 use resultlens::proxy::{http, wrap};
@@ -26,12 +27,42 @@ enum Command {
     /// Remote: resultlens wrap --name github --url https://example.com/mcp --bearer-env GITHUB_TOKEN
     #[command(verbatim_doc_comment)]
     Wrap(Box<Wrap>),
+    /// Put the proxy in front of the servers that your AI clients already use
+    ///
+    /// Only shows what it would do, unless you add --apply.
+    Import {
+        /// Do it
+        #[arg(long)]
+        apply: bool,
+        #[command(flatten)]
+        which: Which,
+    },
+    /// Take the proxy out of the configuration of your AI clients
+    Undo {
+        /// Only show what would be done
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        which: Which,
+    },
     /// Show how many tokens were saved, per tool
     Stats {
         /// Only count the last N days
         #[arg(long, value_name = "N")]
         days: Option<u64>,
     },
+}
+
+#[derive(Args)]
+struct Which {
+    /// Only these servers
+    names: Vec<String>,
+    /// Only this client; repeatable [default: all that are found]
+    #[arg(long, value_enum)]
+    client: Vec<Client>,
+    /// A configuration file with `mcpServers`, such as a project's .mcp.json; repeatable
+    #[arg(long, value_name = "FILE")]
+    file: Vec<PathBuf>,
 }
 
 #[derive(Args)]
@@ -52,20 +83,23 @@ struct Wrap {
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
     /// Use a remote server (Streamable HTTP) instead of a command
-    #[arg(long, value_name = "URL", conflicts_with = "server")]
+    #[arg(long, value_name = "URL", group = "remote", conflicts_with = "server")]
     url: Option<Url>,
+    /// Environment variable with the URL, if that contains a key
+    #[arg(long, value_name = "VAR", group = "remote", conflicts_with = "server")]
+    url_env: Option<String>,
     /// Environment variable with the token for the remote server
-    #[arg(long, value_name = "VAR", requires = "url")]
+    #[arg(long, value_name = "VAR", requires = "remote")]
     bearer_env: Option<String>,
     /// Header for the remote server, with its value in an environment variable; repeatable
-    #[arg(long, value_name = "NAME=VAR", requires = "url")]
+    #[arg(long, value_name = "NAME=VAR", requires = "remote")]
     header_env: Vec<String>,
     /// Header for the remote server; repeatable. Other programs can see the value, so use
     /// --header-env for secrets
-    #[arg(long, value_name = "NAME: VALUE", requires = "url")]
+    #[arg(long, value_name = "NAME: VALUE", requires = "remote")]
     header: Vec<String>,
     /// Server command and its arguments
-    #[arg(last = true, required_unless_present = "url")]
+    #[arg(last = true, required_unless_present = "remote")]
     server: Vec<OsString>,
 }
 
@@ -73,6 +107,8 @@ struct Wrap {
 async fn main() {
     let result = match Cli::parse().command {
         Command::Wrap(args) => run_wrap(*args).await,
+        Command::Import { apply, which } => change(which, false, apply).await,
+        Command::Undo { dry_run, which } => change(which, true, !dry_run).await,
         Command::Stats { days } => state_dir().and_then(|d| stats::report(&d, days)).map(|text| {
             print!("{text}");
             0
@@ -84,6 +120,23 @@ async fn main() {
     });
     // Reading stdin blocks a runtime thread, so a normal return would wait for more input.
     std::process::exit(code);
+}
+
+async fn change(which: Which, undo: bool, apply: bool) -> Result<i32> {
+    // Clients started from the desktop often do not know the PATH of a terminal.
+    let exe = std::env::current_exe().context("cannot find the path of resultlens")?;
+    let exe = exe.into_os_string().into_string().ok().context("the path of resultlens is not UTF-8")?;
+    let state_dir = state_dir()?;
+    let request =
+        Request { clients: which.client, files: which.file, names: which.names, undo, apply, exe, state_dir };
+    Ok(if clients::run(&request).await? { 0 } else { 1 })
+}
+
+fn secret(var: &str) -> Result<String> {
+    match std::env::var(var) {
+        Ok(v) if !v.trim().is_empty() => Ok(v),
+        _ => bail!("the environment variable {var} is not set"),
+    }
 }
 
 /// The headers for a remote server.
@@ -98,10 +151,6 @@ fn headers(args: &Wrap, url: &Url) -> Result<HeaderMap> {
         headers.insert(name, value);
         anyhow::Ok(())
     };
-    let env = |var: &str| match std::env::var(var) {
-        Ok(v) if !v.trim().is_empty() => Ok(v),
-        _ => bail!("the environment variable {var} is not set"),
-    };
     for h in &args.header {
         let (name, value) = h.split_once(':').context("--header needs the form \"Name: value\"")?;
         if name.trim().eq_ignore_ascii_case(AUTHORIZATION.as_str()) {
@@ -111,10 +160,10 @@ fn headers(args: &Wrap, url: &Url) -> Result<HeaderMap> {
     }
     for h in &args.header_env {
         let (name, var) = h.split_once('=').context("--header-env needs the form NAME=VAR")?;
-        add(name, env(var)?, true)?;
+        add(name, secret(var)?, true)?;
     }
     if let Some(var) = &args.bearer_env {
-        add(AUTHORIZATION.as_str(), format!("Bearer {}", env(var)?.trim()), true)?;
+        add(AUTHORIZATION.as_str(), format!("Bearer {}", secret(var)?.trim()), true)?;
     }
     let local = url.host_str().is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"));
     if url.scheme() == "http" && !local && headers.values().any(HeaderValue::is_sensitive) {
@@ -124,7 +173,11 @@ fn headers(args: &Wrap, url: &Url) -> Result<HeaderMap> {
 }
 
 async fn run_wrap(args: Wrap) -> Result<i32> {
-    let remote = args.url.as_ref().map(|url| {
+    let url = match &args.url_env {
+        Some(var) => Some(secret(var)?.trim().parse().with_context(|| format!("{var} is not a URL"))?),
+        None => args.url.clone(),
+    };
+    let remote = url.as_ref().map(|url: &Url| {
         if !matches!(url.scheme(), "http" | "https") {
             bail!("--url must start with https:// or http://");
         }

@@ -21,6 +21,9 @@ fn main() {
         }
         return;
     }
+    if std::path::Path::new(&args[0]).file_stem().is_some_and(|n| n == "claude") {
+        return claude(&args[1..]);
+    }
     if args.get(1).map(String::as_str) == Some("--http") {
         return serve();
     }
@@ -270,4 +273,43 @@ fn exchange(mut out: TcpStream) -> std::io::Result<()> {
     }
     out.write_all(sse.as_bytes())?;
     lines.iter().try_for_each(|l| write!(out, "event: message\r\ndata: {l}\r\n\r\n"))
+}
+
+/// Stands in for `claude mcp add-json` and `claude mcp remove`, when called by that name.
+fn claude(args: &[String]) {
+    let path = std::path::PathBuf::from(std::env::var("CLAUDE_CONFIG_DIR").unwrap()).join(".claude.json");
+    let mut root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let [_, verb, "-s", scope, name, ..] = args[..] else { panic!("{args:?}") };
+    let place = match scope {
+        "user" => &mut root,
+        _ => {
+            // The same folder can be written in several ways, above all on Windows.
+            let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let projects = root["projects"].as_object_mut().unwrap();
+            let is_here = |dir: &str| std::fs::canonicalize(dir).is_ok_and(|d| d == here);
+            projects.iter_mut().find(|(dir, _)| is_here(dir)).expect("a known project").1
+        }
+    };
+    let servers = place["mcpServers"].as_object_mut().unwrap();
+    let fail = |why: &str| {
+        eprintln!("{why}");
+        std::process::exit(1);
+    };
+    if verb == "remove" {
+        if servers.remove(name).is_none() {
+            fail("no such server");
+        }
+    } else {
+        assert_eq!((verb, args[5]), ("add-json", "-"));
+        let entry: Value = serde_json::from_reader(std::io::stdin()).unwrap();
+        if servers.contains_key(name) {
+            fail("already exists");
+        }
+        if std::env::var_os("FAKE_REFUSES").is_some() && entry["args"][0] == "wrap" {
+            fail("not today");
+        }
+        servers.insert(name.to_owned(), entry);
+    }
+    std::fs::write(path, root.to_string()).unwrap();
 }

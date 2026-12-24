@@ -91,6 +91,52 @@ fn client(headers: HeaderMap) -> Result<Client> {
         .context("cannot set up HTTP")
 }
 
+/// What a server says to someone who only introduces themselves.
+pub enum Probe {
+    Works,
+    /// Without other credentials.
+    Refused,
+    Fails(String),
+}
+
+pub async fn probe(url: &str, headers: &[(String, String)]) -> Probe {
+    let map: Option<HeaderMap> = headers
+        .iter()
+        .map(|(k, v)| Some((HeaderName::try_from(k).ok()?, HeaderValue::try_from(v.trim()).ok()?)))
+        .collect();
+    let (Some(map), Ok(url)) = (map, Url::parse(url)) else {
+        return Probe::Fails("its URL or headers are not valid".into());
+    };
+    let Ok(client) = client(map) else { return Probe::Fails("HTTP does not work here".into()) };
+    let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"resultlens","version":"0"}}}"#;
+    let request = client
+        .post(url.clone())
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json, text/event-stream")
+        .timeout(CONNECT)
+        .body(hello);
+    let resp = match request.send().await {
+        Ok(resp) => resp,
+        Err(e) => return Probe::Fails(format!("the server cannot be reached: {}", causes(e))),
+    };
+    if resp.status().is_success() {
+        let kind = media_type(&resp);
+        if kind != "application/json" && kind != EVENTS {
+            return Probe::Fails(format!("the server answers with {kind:?}, which is not MCP over HTTP"));
+        }
+        if let Some(session) = session_of(&resp) {
+            let _ = client.delete(url).header(SESSION, session).timeout(GOODBYE).send().await;
+        }
+        return Probe::Works;
+    }
+    if matches!(resp.status().as_u16(), 401 | 403) || resp.headers().contains_key(WWW_AUTHENTICATE) {
+        return Probe::Refused;
+    }
+    let refusal = Refusal::read(resp).await;
+    // A server for newer protocols only still answers in the language of MCP.
+    if refusal.json.is_some() { Probe::Works } else { Probe::Fails(refusal.text) }
+}
+
 struct Link {
     client: Client,
     url: Url,
