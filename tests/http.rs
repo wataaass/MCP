@@ -245,4 +245,6 @@ fn unreachable_servers_give_errors() {
     assert!(error(&s.hello).contains("cannot reach http://127.0.0.1"), "{}", s.hello);
     let why = error(&s.raw("tools/list", json!({})));
     assert!(why.contains("cannot reach"), "{why}");
+    s.send(&json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]));
+    assert!(s.line().contains("does not support batches"));
 }

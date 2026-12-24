@@ -45,6 +45,8 @@ const MAX_ERROR: usize = 64 << 10;
 /// Error code of the protocol for headers that do not match the body.
 const HEADER_MISMATCH: &str = "-32020";
 
+const NO_BATCH: &[u8] = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"resultlens does not support batches for remote servers"}}"#;
+
 /// Returns the exit code to use.
 pub async fn run(url: Url, headers: HeaderMap, filter: Filter, stats: Option<Recorder>) -> Result<i32> {
     let client = client(headers)?;
@@ -176,6 +178,13 @@ impl Link {
     async fn pump(self: Arc<Self>, mut input: impl AsyncBufReadExt + Unpin) {
         while let Some(line) = self.relay.next_line(&mut input).await {
             if line.trim_ascii().is_empty() {
+                continue;
+            }
+            if line.trim_ascii_start().starts_with(b"[") {
+                // Only protocol 2025-03-26 had them. Without a reply, the client would wait forever.
+                if self.relay.deliver(NO_BATCH.to_vec()).await.is_none() {
+                    return;
+                }
                 continue;
             }
             let msg = Arc::new(Message::new(line));
