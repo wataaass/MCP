@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use common::{Session, TempDir, VERSIONS, fake, id_in, text};
@@ -190,6 +190,6 @@ fn no_process_left_after_the_server_quits() {
 #[test]
 fn no_process_left_after_sigterm() {
     leaves_nothing_behind("term", |s| {
-        Command::new("kill").arg(s.child.id().to_string()).status().unwrap();
+        std::process::Command::new("kill").arg(s.child.id().to_string()).status().unwrap();
     });
 }
