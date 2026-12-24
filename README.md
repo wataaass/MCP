@@ -119,4 +119,4 @@ Made with Claude Code since December 2026. The owner decides direction and speci
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The programs also contain [third-party software](THIRD-PARTY-LICENSES.txt).
