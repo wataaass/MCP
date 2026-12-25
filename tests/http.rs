@@ -192,3 +192,17 @@ fn unreachable_servers_give_errors() {
     s.send(&json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]));
     assert!(s.line().contains("does not support batches"));
 }
+
+#[test]
+fn lazy_calls_get_the_headers_of_the_real_tool() {
+    let server = Server::start(None);
+    let mut s = Session::start(server.command(&["--lazy"]), "2026-07-28");
+    s.raw("tools/list", json!({}));
+    let page = s.raw("tools/list", json!({"cursor": "2"}));
+    assert!(page.contains("describe_tools") && page.contains("- regional: Look up a region"), "{page}");
+    // The server refuses calls whose headers do not match.
+    let r = s.call("call_tool", json!({"name": "regional", "arguments": {"region": "eu"}}));
+    assert!(text(&r).contains("eu"), "{r}");
+    let big = s.call("call_read_tool", json!({"name": "rows", "arguments": {}}));
+    assert!(text(&big).starts_with("[resultlens]"), "{big}");
+}

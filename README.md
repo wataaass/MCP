@@ -24,7 +24,7 @@ resultlens import
 resultlens import --apply
 ```
 
-`import` finds the servers of Claude Code, Claude Desktop and Grok Build (formerly Cursor), and puts the proxy in front of each. Name servers to pick only those, or add `--client claude-code`. Use `--file` for any other JSON file with `mcpServers`, such as a project's `.mcp.json`. To take the proxy out again:
+`import` finds the servers of Claude Code, Claude Desktop, Grok Build (formerly Cursor), Zed, Cline and LM Studio, and puts the proxy in front of each. Name servers to pick only those, or add `--client claude-code`. Use `--file` for any other JSON file with `mcpServers`, such as a project's `.mcp.json`. For Zed, also read about [many tools](#many-tools). To take the proxy out again:
 
 ```bash
 resultlens undo
@@ -34,7 +34,7 @@ resultlens undo
 - `undo` only touches the entries that use the proxy, so later changes to your configuration survive.
 - Remote servers are contacted once during `import`, to see whether they work without a browser login. Those that need one are skipped.
 - Before the first change to a file, a copy is saved next to it as `*.resultlens-backup`. It can contain your tokens, like the file itself. `undo` removes it when it could restore everything.
-- Files with comments are left alone.
+- Only the server entries are changed. Comments and other settings stay.
 - For Claude Code, changes go through the `claude mcp` command, so run this in a normal terminal and not from within a session.
 
 ## Set it up by hand
@@ -77,7 +77,26 @@ Results above about 4,000 tokens become a short digest. The proxy adds one tool,
 - Full results stay in memory only, for up to an hour and about 64 MB in total. Nothing is written to disk.
 - Errors, images and small results are passed on as they are.
 
-It pays off when the model needs part of a large result, and costs more when it needs all of it. In our [benchmark](docs/BENCHMARK.md), reading part of a list took 82–98% fewer tokens. Reading everything took 10–22% more tokens, and by our estimate more than twice the cost, because of the extra round trips. These are scripted scenarios with made-up data. Success rates with real models have not been measured yet.
+It pays off when the model needs part of a large result, and costs more when it needs all of it.
+
+- **With a real model:** Claude Haiku answered 10 questions about a made-up shop, 3 times each. It got all of them right with and without the proxy, and read 26% fewer tokens with it. In 4 of the 10 questions it read more, up to twice as much. See the [results](docs/AGENT.md) (in Japanese).
+- **Scripted:** reading part of a list took 82–98% fewer tokens. Reading everything took 10–22% more tokens, and by our estimate more than twice the cost, because of the extra round trips. See the [benchmark](docs/BENCHMARK.md) (in Japanese).
+
+Both compare with a client that passes everything to the model. Clients such as Claude Code move very large results to a file by themselves, so expect less there.
+
+### Many tools
+
+Some clients, such as Zed, send the definition of every tool to the model with every request. For those, add `--lazy`:
+
+```bash
+resultlens import --client zed --lazy --apply
+```
+
+The model then sees a list of tool names, looks up the ones it needs with `describe_tools`, and runs them with `call_read_tool` or `call_tool`. For six public servers with 140 tools, this cut the definitions from about 37,000 to 6,000 tokens. In the test above, the model read 62% fewer tokens in total, with the same answers.
+
+- Don't use it with Claude Code, Grok Build, Codex, OpenCode or recent versions of VS Code. They already load tools on demand.
+- **Permissions of your client for single tools no longer apply**, as it only sees `call_tool`. Rules for a whole server still do. Use `[policy]` below to block tools.
+- Servers with few tools stay as they are.
 
 To see what it saves you:
 
@@ -93,6 +112,7 @@ Optional, in `~/.config/resultlens/config.toml` (Windows: `%APPDATA%\resultlens\
 
 ```toml
 threshold_tokens = 4000            # condense results above this
+lazy = false                       # true: same as --lazy, for all servers and clients
 
 [policy]
 read_only = true                   # only tools that are marked as read-only

@@ -27,15 +27,15 @@ wrap（標準）: サーバーごとに1つ。名前と権限ルールはその�
   クライアント ⇄ [resultlens wrap] ⇄ github サーバー
   クライアント ⇄ [resultlens wrap] ⇄ notion サーバー
 
-bundle（任意）: 遅延読み込みのないクライアント向け。全サーバーを束ねる
-  クライアント ⇄ [resultlens bundle] ⇄ github, notion, ...
+wrap --lazy（任意）: 遅延読み込みのないクライアント向け。ツール一覧を名前だけにする
+  クライアント ⇄ [resultlens wrap --lazy] ⇄ github サーバー
 
 共通の中核: 要約 / キャッシュ / read_result / ポリシー / 統計
 ```
 
 `wrap` を標準にする理由は権限にある。Claude Code の許可・拒否ルールは `mcp__github__create_issue` のようにサーバー名を含む。全部を1つに束ねると名前が変わり、既存の**拒否ルールまで一致しなくなる**。`wrap` ならサーバー名もツール名も変わらない。
 
-短所は、サーバーの数だけプロセスと `read_result` が増えること。遅延読み込みのないクライアントで多数のサーバーを使うなら `bundle` を選ぶ。
+短所は、サーバーの数だけプロセスと `read_result` が増えること。遅延読み込みのないクライアントでは `--lazy` を付ける。
 
 ### rmcp を使うか、自前にするか
 
@@ -43,7 +43,6 @@ bundle（任意）: 遅延読み込みのないクライアント向け。全サ
 |---|---|---|
 | `wrap` の stdio | 自前。JSON-RPC の行をそのまま流し、必要な応答だけ書き換える | 下記 |
 | `wrap` の HTTP | 自前。HTTP の送受信だけ `reqwest` に任せ、メッセージはそのまま流す | 下記 |
-| `bundle` | `rmcp` 3.17 | 複数サーバーの集約と、新旧プロトコルの仲介が要る |
 
 `rmcp` の型を通すと、未知のフィールドが落ち、未知の content 型では呼び出しごと失敗した。HTTP クライアントも同じ型を通る。進捗トークンの付け替えや、新旧クライアントの仲介も必要になる。
 
@@ -53,6 +52,7 @@ bundle（任意）: 遅延読み込みのないクライアント向け。全サ
 
 - `tools/list` の応答: 最後のページに `read_result` を足す。圧縮対象のツールから `outputSchema` を外す。ポリシーで禁止したツールを消す
 - `tools/call` の要求: `read_result` には自分で答える。禁止ツールは拒否する
+- `--lazy` のとき: 一覧を窓口のツールに置き換え、窓口への要求を元のツールへの要求に直す
 - `tools/call` の応答: しきい値を超えたら要約に差し替える。`structuredContent` を要約したときは、一緒に届いた長い本文を ID だけの案内に変える（同じ内容を別の書式で返すサーバーがあり、残すと元より増えるため）
 
 `outputSchema` を外すのは、仕様上、宣言したサーバーはそれに合う結果を返す義務があるため。要約を返すと違反になる。
@@ -79,7 +79,6 @@ AI クライアントからは、リモートのサーバーも stdio のサー�
 |---|---|
 | 非同期・プロセス | `tokio`、`process-wrap`（子プロセスを木ごと終了）、`which`（Windows の `npx.cmd` 対策） |
 | HTTP | `reqwest`（TLS は `rustls` + `aws-lc-rs`。`ring` は `rustls` で非推奨になった） |
-| MCP（`bundle`） | `rmcp` |
 | JSON | `serde_json`（`raw_value`）と自前の木構造（数値を元の文字列のまま持つ） |
 | CLI・設定 | `clap`、`toml` |
 | トークン推定 | `tiktoken-rs` |
@@ -106,16 +105,24 @@ M4 時点のリリース版は 8.8 MB（Linux x64）。HTTP を足す前は 6.0 
 - 存在しない `path` には、近い候補を返す
 - ID が期限切れなら、その旨だけ返す。元のツールは**自動で再実行しない**（書き込みが二重に走るため）
 
-### bundle: 窓口は4つ
+### wrap --lazy: 窓口は4つ
+
+ツール定義を毎回すべて AI に送るクライアント（Zed など）向け。Claude Code、Grok Build、Codex、OpenCode、VS Code（対応モデル）は遅延読み込みを備えているので、付けない。
 
 | ツール | 役割 |
 |---|---|
-| `search_tools(query, server?, limit?)` | 上位の候補を**スキーマ込み**で返す。別途スキーマを取る往復をなくす |
-| `call_read_tool(tool, arguments)` | サーバーが `readOnlyHint: true` と宣言したツールだけを実行する |
-| `call_tool(tool, arguments)` | それ以外も実行する。読み取り専用とは名乗らない |
+| `describe_tools(names)` | ツールの説明と引数の定義を返す。引数 `names` の説明に、全ツールの名前と一言説明を載せる |
+| `call_read_tool(name, arguments)` | サーバーが `readOnlyHint: true` と宣言したツールだけを実行する |
+| `call_tool(name, arguments)` | それ以外も実行する。読み取り専用とは名乗らない |
 | `read_result(...)` | wrap と同じ |
 
-実行の窓口を2つに分けるのは、`call_tool` を1回許可しただけで全サーバーの書き込みまで許してしまうのを防ぐため。
+- 名前が最初から全部見えるので、検索は要らない。公表されている試験では、検索（BM25）は正しいツールを外すことが多い
+- 一覧をツールの説明文ではなく引数の説明に置くのは、長い説明文を切り詰めるクライアントがあるため
+- 実行の窓口を2つに分けるのは、`call_tool` を1回許可しただけで書き込みまで許してしまうのを防ぐため
+- 定義が合計 2,000 トークン以下のサーバーは、元の一覧のまま見せる。一覧が 2,500 トークンを超えるサーバーでは、一言説明を省く
+- 説明を見ずに呼んで失敗したら、エラーにそのツールの定義を1回だけ添える
+- クライアント側の、ツール単位の許可・拒否ルールは効かなくなる。サーバー単位のルールと、resultlens のポリシーは効く
+- 一覧が複数のページに分かれているときは、最後のページにまとめて出す
 
 ### 要約の形
 
@@ -185,10 +192,6 @@ JSON 以外は、行数、先頭、末尾、`error` や `panic` を含む行を�
 
 メモリのみ。合計 64 MB、60 分で破棄し、古いものから消す。ディスクには書かない。
 
-### ツール検索（bundle）
-
-BM25 をツール名 3、説明 1、引数名 0.5 の重みで使う。`create_issue` や `createIssue` は単語に分ける。0件なら、サーバーごとのツール数を返して言い換えを促す。埋め込み検索はモデル同梱が必要になるため入れない。
-
 ## 5. 導入と安全
 
 ```bash
@@ -200,7 +203,9 @@ resultlens stats
 
 `import` は、`npx -y server-x` を `resultlens wrap --name x -- npx -y server-x` に変えるだけにする。`env` はそのまま残し、秘密の値を自前の設定に写さない。HTTP のヘッダーはコマンド引数に書かず、環境変数で渡す（プロセス一覧から見えるため）。
 
-- 最初の版の対応先: Claude Code、Claude Desktop、Grok Build（旧 Cursor）。次に VS Code と Codex
+- 対応先: Claude Code、Claude Desktop、Grok Build（旧 Cursor）、Zed、Cline、LM Studio。次に VS Code と Codex
+- `--lazy` は、頼まれたときだけ付ける。クライアント側のツール単位の拒否ルールが、黙って外れるのを防ぐため
+- Cline は、`type` のない URL を SSE とみなす。ほかと書き方が違うので、ファイル名で見分ける
 - 書き込むコマンドは絶対パスにする。デスクトップから起動したクライアントは、ターミナルの PATH を知らないことがあるため
 - `~/.claude.json` はアカウント情報なども含むので直接編集せず、`claude mcp` コマンドを使う。上書きの命令がないので、消してから足す。失敗したら元に戻し、途中で止まっても失わないよう、終わるまで元の内容を手元に残す
 - `claude mcp` が黙って落とす項目（`cwd` など）があるエントリーは、取り込まない
@@ -208,7 +213,7 @@ resultlens stats
 - リモートのサーバーは、取り込む前に一度だけ接続し、ログインが要るかどうかを確かめる
 - URL の中に鍵がありそうなら、URL も環境変数で渡す（`--url-env`）
 - `undo` は、包んだエントリーだけを逆に変換する。元の値はエントリーの中に全部あるので、別の記録は要らず、取り込んだ後の変更も消えない。ほかに変更がなければ、バックアップから1バイトも違わない形に戻す
-- コメント付きの JSON は、コメントが消えるので触らない
+- 設定ファイルは、該当するエントリーの部分だけを差し替える。Zed の設定のようなコメント付きの JSON でも、ほかの部分は変わらない
 
 配布は `cargo-dist` で行う。版のタグを push すると、`.github/workflows/release.yml` が5つの環境向けの実行ファイルと、インストール用のスクリプトを作って公開する。PR では作るだけで、公開しない。Linux 版は、どの配布版でも動くように musl で静的リンクする。
 
@@ -247,14 +252,9 @@ compress = false
 | 2. 台本 | 質問ごとに必要な情報を決め、`read_result` の往復も数える | 追加取得込みの削減、情報の欠け | CI で毎回 |
 | 3. 実タスク | 実際の AI に 20 問以上を各5回解かせる | **成功率**、総トークン、ターン数 | 手動（API 料金がかかる） |
 
-3段目では次の4条件を比べる。
+3段目は `examples/agent` で行い、結果を [AGENT.md](AGENT.md) に置く。直結（全スキーマ、退避なし）、`wrap`、`wrap --lazy` を、Claude Code の Haiku で10問・各3回ずつ比べる。
 
-- 直結（全スキーマ、退避なし）
-- 直結（クライアント標準の遅延読み込みと退避あり）
-- `wrap`
-- `bundle`
-
-README の先頭には、2番目の条件と比べた数字を載せる。1番目とだけ比べると、いまの利用者には実感のない大きな数字になる。固定データは架空の値で作り、実在の人のデータを入れない。
+クライアント標準の遅延読み込みと退避を使う条件とは、まだ比べていない。README には、どの条件と比べた数字かを必ず書く。固定データは架空の値で作り、実在の人のデータを入れない。
 
 ## 7. 作る順番
 
@@ -265,10 +265,8 @@ README の先頭には、2番目の条件と比べた数字を載せる。1番�
 | M2 ✓ | 要約、キャッシュ、`read_result` | 段1・2のベンチマークが CI で動く |
 | M3 ✓ | ポリシー、`stats` | 禁止ツールが一覧にも実行にも出ない |
 | M4 ✓ | HTTP 接続（ヘッダー認証） | GitHub のリモート版で動く |
-| M5 | `import` / `undo`、バイナリ配布 | 3クライアントで往復して元に戻る。**v0.1 公開** |
-| M6 | `bundle` と検索 | **v0.2 公開**。段3の結果を README に載せる |
-
-`bundle` を v0.2 に回すのは、`wrap` だけで主役の機能を試せるため。
+| M5 ✓ | `import` / `undo`、バイナリ配布 | 3クライアントで往復して元に戻る。**v0.1 公開** |
+| M6 | `wrap --lazy`、`import` の対応先の追加、段3の計測 | 実際の AI が窓口を使って答えられる。段3の結果を README に載せる |
 
 ```text
 src/
@@ -278,14 +276,13 @@ src/
     filter.rs      メッセージの書き換え（入出力なし）
     wrap.rs        stdio の行をそのまま流す
     http.rs        M4
-    bundle.rs      M6
+    lazy.rs        名前だけの一覧と窓口（M6）
   digest/          detect.rs, table.rs, outline.rs, text.rs
   store.rs         結果のキャッシュ
   read_result.rs   path, fields, search
-  search.rs        BM25（M6）
   policy.rs / config.rs / tokens.rs / stats.rs / json.rs / path.rs / table.rs
 tests/             試験用サーバー、3つの版との一致
-bench/             fixtures/, scenarios/, agent/
+examples/          bench.rs（段1・2）、agent/（段3）、data/（架空のデータ）
 ```
 
 ## 8. 確かめたことと、まだのこと
@@ -295,6 +292,9 @@ bench/             fixtures/, scenarios/, agent/
 - Claude Code 2.1.358 は、`structuredContent` があれば本文を無視する。`outputSchema` の有無は関係ない
 - Claude Code（Haiku）が、要約を見て自分で `read_result` を呼び、2問とも正しく答えた。少数の動作確認で、成功率の計測ではない
 - Microsoft Learn、DeepWiki、Cloudflare Docs の公開サーバーに、2025-11-25 と 2026-07-28 の両方でつながった
+
+- `--lazy` は、公開されている6つのサーバー（140ツール）の定義を、約 37,000 トークンから約 6,000 に減らした
+- 段3では、3条件とも30問すべてに正解した。読んだ量は直結と比べて `wrap` が −26%、`--lazy` が −62%。10問中4問では `wrap` のほうが多かった
 
 まだのこと:
 
@@ -310,6 +310,6 @@ bench/             fixtures/, scenarios/, agent/
 
 - リポジトリ名を `resultlens` に変え、既定ブランチを `main` にする（本人が GitHub の設定で行う）
 - GitHub のリモート版に、本物のトークンでつなぐ
-- `import` と `undo` を、手元の Claude Code、Claude Desktop、Grok Build で試す
+- `import` と `undo` を、手元の Claude Code、Claude Desktop、Grok Build で試す。Zed、Cline、LM Studio も、使っているものがあれば試す
 - `licenses/rust-standard-library.html` を、ビルドに使う Rust のものと入れ替える（[手順](../licenses/README.md)）
 - 版を `0.1.0` にして、タグを打つ（本人の指示があるまで打たない）

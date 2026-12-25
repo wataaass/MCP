@@ -32,6 +32,7 @@ impl Relay {
         while let Some(line) = read_line(input).await {
             match self.with(|f| f.from_client(&line)) {
                 FromClient::Forward => return Some(line),
+                FromClient::Send(s) => return Some(format!("{s}\n").into_bytes()),
                 FromClient::Reply(s) => self.send(s.into_bytes()).await?,
                 FromClient::Drop => {}
             }

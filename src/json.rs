@@ -4,6 +4,7 @@
 //! `arbitrary_precision` feature avoids that but breaks untagged enums in other crates.
 
 use std::fmt::Write;
+use std::ops::Range;
 
 use serde_json::value::RawValue;
 
@@ -26,6 +27,32 @@ impl Json {
         let raw: &RawValue = serde_json::from_str(text).ok()?;
         let mut p = Parser { s: raw.get(), i: 0 };
         p.value(0)
+    }
+
+    /// The keys of the object that starts at `at`, and where their values are. The text must be
+    /// valid JSON.
+    pub fn members(text: &str, at: usize) -> Option<Vec<(String, Range<usize>)>> {
+        let mut p = Parser { s: text, i: at };
+        if p.peek()? != b'{' {
+            return None;
+        }
+        p.i += 1;
+        let mut members = Vec::new();
+        loop {
+            match p.peek()? {
+                b'}' => return Some(members),
+                b',' => p.i += 1,
+                _ => {
+                    let key = p.string()?;
+                    p.peek()?; // ':'
+                    p.i += 1;
+                    p.peek()?;
+                    let start = p.i;
+                    p.value(0)?;
+                    members.push((key, start..p.i));
+                }
+            }
+        }
     }
 
     pub fn str(s: impl Into<String>) -> Json {
@@ -81,8 +108,9 @@ impl Json {
         out
     }
 
-    /// Laid out over several lines, for files that people read.
-    pub fn to_pretty(&self, indent: &str) -> String {
+    /// Laid out over several lines, for files that people read. `line` is what the line on which
+    /// this starts is indented by.
+    pub fn to_pretty(&self, indent: &str, line: &str) -> String {
         fn write(v: &Json, indent: &str, line: &str, out: &mut String) {
             let inner = format!("{line}{indent}");
             let item = |out: &mut String, i: usize| {
@@ -112,7 +140,7 @@ impl Json {
             }
         }
         let mut out = String::new();
-        write(self, indent, "", &mut out);
+        write(self, indent, line, &mut out);
         out
     }
 
@@ -146,6 +174,48 @@ impl Json {
             }
         }
     }
+}
+
+/// Replaces comments and trailing commas by spaces, so that every position stays the same.
+pub fn without_comments(text: &str) -> String {
+    let mut out = text.as_bytes().to_vec();
+    if text.starts_with('\u{feff}') {
+        out[..3].fill(b' ');
+    }
+    let mut comma = None; // the last one, if nothing has followed yet
+    let mut i = 0;
+    while i < out.len() {
+        let end = match (out[i], out.get(i + 1)) {
+            (b'"', _) => {
+                let mut end = i + 1;
+                while end < out.len() && out[end] != b'"' {
+                    end += if out[end] == b'\\' { 2 } else { 1 };
+                }
+                comma = None;
+                i = end + 1;
+                continue;
+            }
+            (b'/', Some(b'/')) => text[i..].find('\n').map_or(out.len(), |n| i + n),
+            (b'/', Some(b'*')) => text[i + 2..].find("*/").map_or(out.len(), |n| i + n + 4),
+            (b, _) => {
+                match b {
+                    b',' => comma = Some(i),
+                    b'}' | b']' => {
+                        if let Some(at) = comma.take() {
+                            out[at] = b' ';
+                        }
+                    }
+                    b if !b.is_ascii_whitespace() => comma = None,
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+        };
+        out[i..end].iter_mut().filter(|b| **b != b'\n').for_each(|b| *b = b' ');
+        i = end;
+    }
+    String::from_utf8(out).expect("only whole characters were replaced")
 }
 
 pub fn write_str(s: &str, out: &mut String) {
@@ -272,6 +342,19 @@ mod tests {
         }
         let spaced = "{ \"a\" : [ 1 , 2 ] ,\n \"b\" : \"\\u3042\\ud83d\\ude00\" }";
         assert_eq!(Json::parse(spaced).unwrap().to_text(), r#"{"a":[1,2],"b":"あ😀"}"#);
+    }
+
+    #[test]
+    fn comments_are_blanked_in_place() {
+        let text = "\u{feff}// あ\n{\"a//b\": [1, 2, /* x, */ ], \"c\\\"\": {\"d\": \"/*\"},\n}";
+        let plain = without_comments(text);
+        assert_eq!(plain.len(), text.len());
+        assert_eq!(Json::parse(&plain).unwrap().to_text(), r#"{"a//b":[1,2],"c\"":{"d":"/*"}}"#);
+        let members = Json::members(&plain, plain.find('{').unwrap()).unwrap();
+        assert_eq!(&text[members[1].1.clone()], r#"{"d": "/*"}"#);
+        for broken in ["{\"a", "{ /* ", "{,}", "\"\\"] {
+            assert!(Json::parse(&without_comments(broken)).is_none_or(|_| broken == "{,}"), "{broken}");
+        }
     }
 
     #[test]
