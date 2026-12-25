@@ -1,6 +1,6 @@
 //! Benchmark with a real model: does it still find the right answer, and what does that take?
 //!
-//! `cargo run --release --example agent [RUNS]` asks Claude Code (Haiku) each question under each
+//! `cargo run --release --example agent [RUNS [CONDITION]]` asks Claude Code (Haiku) each question under each
 //! condition, and prints docs/AGENT.md. This uses up your plan or credit. `-- --server` is the MCP server
 //! that it works with; all data is made up.
 
@@ -32,9 +32,16 @@ fn main() {
         return serve();
     }
     let runs = arg.map_or(1, |n| n.parse().expect("a number of runs"));
+    // `wrap` leaves out the other two.
+    let only = std::env::args().nth(2);
+    let chosen: Vec<usize> = (0..CONDITIONS.len())
+        .filter(|&c| only.as_ref().is_none_or(|o| CONDITIONS[c].0.trim_matches('`') == o))
+        .collect();
+    assert!(!chosen.is_empty(), "no such condition");
     let tasks = tasks();
+    let chosen = &chosen;
     let jobs: Vec<_> = (0..runs)
-        .flat_map(|run| (0..tasks.len()).flat_map(move |t| (0..CONDITIONS.len()).map(move |c| (run, t, c))))
+        .flat_map(|run| (0..tasks.len()).flat_map(move |t| chosen.iter().map(move |&c| (run, t, c))))
         .collect();
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
@@ -50,7 +57,7 @@ fn main() {
             });
         }
     });
-    print!("{}", report(&tasks, runs, &results.into_inner().unwrap()));
+    print!("{}", report(&tasks, runs, chosen, &results.into_inner().unwrap()));
 }
 
 struct Task {
@@ -180,7 +187,7 @@ fn ask(task: &Task, proxy: Option<&[&str]>) -> Outcome {
     }
 }
 
-fn report(tasks: &[Task], runs: usize, results: &[(usize, usize, Outcome)]) -> String {
+fn report(tasks: &[Task], runs: usize, chosen: &[usize], results: &[(usize, usize, Outcome)]) -> String {
     let mut cells: BTreeMap<(usize, usize), Vec<&Outcome>> = BTreeMap::new();
     for (t, c, o) in results {
         cells.entry((*t, *c)).or_default().push(o);
@@ -195,7 +202,8 @@ fn report(tasks: &[Task], runs: usize, results: &[(usize, usize, Outcome)]) -> S
          | 条件 | 正解 | 読んだトークン（平均） | ターン | 費用（平均） |\n|---|---:|---:|---:|---:|\n",
         tasks.len()
     );
-    for (c, (name, _)) in CONDITIONS.iter().enumerate() {
+    for &c in chosen {
+        let name = CONDITIONS[c].0;
         let all: Vec<&Outcome> = results.iter().filter(|r| r.1 == c).map(|r| &r.2).collect();
         out += &format!(
             "| {name} | {} | {:.0} | {:.1} | ${:.4} |\n",
@@ -206,11 +214,11 @@ fn report(tasks: &[Task], runs: usize, results: &[(usize, usize, Outcome)]) -> S
         );
     }
     out += "\n問題ごと（正解、読んだトークンの平均）:\n\n| 問題 |";
-    CONDITIONS.iter().for_each(|(name, _)| out += &format!(" {name} |"));
-    out += "\n|---|---:|---:|---:|\n";
+    chosen.iter().for_each(|&c| out += &format!(" {} |", CONDITIONS[c].0));
+    out += &format!("\n|---|{}\n", "---:|".repeat(chosen.len()));
     for (t, task) in tasks.iter().enumerate() {
         out += &format!("| {} |", task.kind);
-        for c in 0..CONDITIONS.len() {
+        for &c in chosen {
             let of = &cells[&(t, c)];
             out += &format!(" {}、{:.0} |", right(of), mean(of, &|o| o.input as f64));
         }
