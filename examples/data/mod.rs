@@ -111,10 +111,10 @@ pub fn log(n: usize) -> String {
     lines.join("\n")
 }
 
-pub fn settings() -> Value {
+pub fn settings(n: usize) -> Value {
     let mut r = Rng(5);
     let mut services = serde_json::Map::new();
-    for i in 0..120 {
+    for i in 0..n {
         let mut s = json!({"image": format!("registry.example.com/{}:{}", r.pick(&["web", "api", "job"]), r.next(90)),
             "env": {"LOG_LEVEL": r.pick(&["info", "debug"]), "POOL": r.next(50)}, "ports": [8000 + i],
             "limits": {"cpu": r.next(8), "memory_mb": 256 * (1 + r.next(8))}, "notes": r.words(25)});

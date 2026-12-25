@@ -306,7 +306,7 @@ fn call(name: &str, args: &Value) -> Result<String, String> {
             need("service")?;
             data::log(3000)
         }
-        "get_settings" => data::settings().to_string(),
+        "get_settings" => data::settings(120).to_string(),
         "list_pages" => {
             json!({"pages": [{"page_id": "p-1", "title": "Handbook"}, {"page_id": "p-2", "title": "Prices"}]})
                 .to_string()

@@ -217,7 +217,7 @@ fn orders() -> Value {
 }
 
 fn settings(staging: bool) -> Value {
-    let mut all = data::settings();
+    let mut all = data::settings(120);
     // Services with an even number have their settings one level deeper.
     all["services"]["svc58"]["override"]["limits"].as_object_mut().unwrap().remove("memory_mb");
     let cpu = &mut all["services"]["svc83"]["limits"]["cpu"];

@@ -30,7 +30,7 @@ pub struct Tool {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            threshold_tokens: 4000,
+            threshold_tokens: 10_000,
             stats: true,
             lazy: false,
             policy: Policy::default(),
@@ -108,7 +108,7 @@ mod tests {
         .unwrap();
         assert!(c.threshold_tokens == 3000 && c.stats && c.policy.read_only);
         assert!(!c.compresses("github", "get_file_contents") && c.compresses("github", "list_issues"));
-        assert_eq!(Config::parse("").unwrap().threshold_tokens, 4000);
+        assert_eq!(Config::parse("").unwrap().threshold_tokens, 10_000);
     }
 
     #[test]

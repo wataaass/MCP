@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 
 use super::lazy::{self, Action, Lazy};
 use crate::config::Config;
-use crate::digest::{self, Hint, digest};
+use crate::digest::{Hint, digest};
 use crate::json::Json;
 use crate::read_result::{self, Args};
 use crate::stats::Event;
@@ -25,8 +25,6 @@ const READER: &str = "read_result";
 /// Used instead if the server already has a tool called `read_result`.
 const READER_ALT: &str = "resultlens_read_result";
 
-/// Documents are often needed whole, so they are left alone up to this many times the threshold.
-const TEXT_FACTOR: f64 = 2.5;
 /// A digest larger than this share of the original is not worth an extra call.
 const MAX_RATIO: f64 = 0.6;
 /// Text next to a structured value stays if it has at most this many tokens.
@@ -375,14 +373,12 @@ impl Filter {
         }
         let parsed = Json::parse(text).filter(|v| !v.is_scalar());
         let compact = parsed.as_ref().map(Json::to_text);
-        let is_text = parsed.as_ref().is_none_or(|v| digest::dominant_text(v).is_some());
-        let limit = if is_text { (threshold as f64 * TEXT_FACTOR) as usize } else { threshold };
 
         // Dropping indentation alone may be enough, and loses nothing.
         let shorter = compact.filter(|c| c.len() < text.len());
         let best = shorter.as_deref().unwrap_or(text);
         let total = tokens::count(best);
-        if total <= limit {
+        if total <= threshold {
             return shorter;
         }
         let root = parsed.unwrap_or_else(|| Json::str(text));
@@ -546,10 +542,10 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_gets_a_higher_limit() {
+    fn plain_text_is_condensed_above_the_threshold() {
         let mut f = filter(1000);
         let text = |n: usize| (0..n).map(|i| format!("line number {i}\n")).collect::<String>();
-        assert!(call(&mut f, "t", &block(&text(400))).is_none());
+        assert!(call(&mut f, "t", &block(&text(150))).is_none());
         assert!(call(&mut f, "t", &block(&text(4000))).unwrap().contains("text, 4000 lines"));
     }
 

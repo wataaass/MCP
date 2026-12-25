@@ -162,7 +162,7 @@ fn search(n: usize) -> Value {
     let mut r = Rng(9);
     let hit = |i: usize, r: &mut Rng| {
         json!({"title": r.words(5), "url": format!("https://docs.example.com/guide/{i}"),
-            "score": 1.0 - i as f64 / 100.0, "content": r.words(400)})
+            "score": 1.0 - i as f64 / 100.0, "content": r.words(900)})
     };
     json!({"query": "retry", "results": (0..n).map(|i| hit(i, &mut r)).collect::<Vec<_>>()})
 }
@@ -173,7 +173,7 @@ fn cases() -> Vec<Case> {
     let get = |i: usize, p: &str| items[i].pointer(p).unwrap().as_str().unwrap().to_owned();
     let table = orders(400);
     let page = blocks(60);
-    let config = settings();
+    let config = settings(240);
     let source = |n| {
         let mut r = Rng(6);
         (0..n)

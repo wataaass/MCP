@@ -74,7 +74,7 @@ struct Wrap {
     /// Server name as in your MCP client; policy rules and result ids use it
     #[arg(long)]
     name: String,
-    /// Condense results above this many tokens (estimated) [default: 4000]
+    /// Condense results above this many tokens (estimated) [default: 10000]
     #[arg(long, value_name = "TOKENS")]
     threshold: Option<usize>,
     /// Block every tool that the server does not mark as read-only
