@@ -11,7 +11,7 @@ impl Rng {
         (self.0 >> 33) as usize % n
     }
 
-    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+    pub fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
         of[self.next(of.len())]
     }
 

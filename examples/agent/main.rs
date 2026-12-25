@@ -1,11 +1,12 @@
 //! Benchmark with a real model: does it still find the right answer, and what does that take?
 //!
-//! `cargo run --release --example agent [RUNS [CONDITION]]` asks Claude Code (Haiku) each question under each
+//! `cargo run --release --example agent [RUNS [CONDITION]] [hard]` asks Claude Code (Haiku) each question under each
 //! condition, and prints docs/AGENT.md. This uses up your plan or credit. `-- --server` is the MCP server
 //! that it works with; all data is made up.
 
 #[path = "../data/mod.rs"]
 mod data;
+mod hard;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -27,18 +28,20 @@ const CONDITIONS: [(&str, Option<&[&str]>); 3] =
     [("直結", None), ("`wrap`", Some(&[])), ("`wrap --lazy`", Some(&["--lazy"]))];
 
 fn main() {
-    let arg = std::env::args().nth(1);
-    if arg.as_deref() == Some("--server") {
-        return serve();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let hard = args.last().is_some_and(|a| a == "hard");
+    args.truncate(args.len() - usize::from(hard));
+    if args.first().is_some_and(|a| a == "--server") {
+        return serve(hard);
     }
-    let runs = arg.map_or(1, |n| n.parse().expect("a number of runs"));
+    let runs = args.first().map_or(1, |n| n.parse().expect("a number of runs"));
     // `wrap` leaves out the other two.
-    let only = std::env::args().nth(2);
+    let only = args.get(1);
     let chosen: Vec<usize> = (0..CONDITIONS.len())
-        .filter(|&c| only.as_ref().is_none_or(|o| CONDITIONS[c].0.trim_matches('`') == o))
+        .filter(|&c| only.is_none_or(|o| CONDITIONS[c].0.trim_matches('`') == o))
         .collect();
     assert!(!chosen.is_empty(), "no such condition");
-    let tasks = tasks();
+    let tasks = if hard { hard::tasks() } else { tasks() };
     let chosen = &chosen;
     let jobs: Vec<_> = (0..runs)
         .flat_map(|run| (0..tasks.len()).flat_map(move |t| chosen.iter().map(move |&c| (run, t, c))))
@@ -49,7 +52,7 @@ fn main() {
         for _ in 0..PARALLEL {
             s.spawn(|| {
                 while let Some(&(run, t, c)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let outcome = ask(&tasks[t], CONDITIONS[c].1);
+                    let outcome = ask(&tasks[t], CONDITIONS[c].1, hard, &format!("{t}-{c}-{run}"));
                     let (right, note) = (outcome.right, &outcome.note);
                     eprintln!("{run} {t} {}: {right} {} {note}", CONDITIONS[c].0, outcome.input);
                     results.lock().unwrap().push((t, c, outcome));
@@ -123,9 +126,12 @@ struct Outcome {
     note: String,
 }
 
-fn ask(task: &Task, proxy: Option<&[&str]>) -> Outcome {
+fn ask(task: &Task, proxy: Option<&[&str]>, hard: bool, name: &str) -> Outcome {
     let me = std::env::current_exe().unwrap();
-    let server = [me.to_str().unwrap().to_owned(), "--server".to_owned()];
+    let mut server = vec![me.to_str().unwrap().to_owned(), "--server".to_owned()];
+    if hard {
+        server.push("hard".into());
+    }
     let mut line: Vec<String> = Vec::new();
     if let Some(flags) = proxy {
         // Built next to the examples.
@@ -145,7 +151,7 @@ fn ask(task: &Task, proxy: Option<&[&str]>) -> Outcome {
     let mut child = Command::new("claude")
         .args(["-p", &task.question, "--model", "haiku", "--system-prompt", SYSTEM, "--tools", ""])
         .args(["--mcp-config", &config, "--strict-mcp-config", "--allowedTools", "mcp__shop"])
-        .args(["--output-format", "json", "--no-session-persistence"])
+        .args(["--output-format", "stream-json", "--verbose", "--no-session-persistence"])
         .current_dir(std::env::temp_dir())
         // Like a client that loads all tools at once and passes on results of any size.
         .env("ENABLE_TOOL_SEARCH", "false")
@@ -164,12 +170,17 @@ fn ask(task: &Task, proxy: Option<&[&str]>) -> Outcome {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let out: Value = serde_json::from_str(&reader.join().unwrap()).unwrap_or(Value::Null);
+    let log = reader.join().unwrap();
+    // To see afterwards what went wrong.
+    if let Some(folder) = std::env::var_os("AGENT_LOG") {
+        std::fs::write(std::path::Path::new(&folder).join(format!("{name}.jsonl")), &log).unwrap();
+    }
+    let out: Value = serde_json::from_str(log.lines().last().unwrap_or_default()).unwrap_or(Value::Null);
     let text = out["result"].as_str().unwrap_or("no result");
     let answer = text.rsplit("ANSWER:").next().unwrap_or_default();
     let plain = |s: &str| {
         s.to_lowercase()
-            .replace(['`', '*', '"', ',', '.', ':'], " ")
+            .replace(['`', '*', '"', ',', '.', ':', '$', '€'], " ")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
@@ -238,8 +249,8 @@ const TAIL: &str = "
 ";
 
 /// A stdio MCP server with a few useful tools among many others.
-fn serve() {
-    let tools = tools();
+fn serve(hard: bool) {
+    let tools = tools(hard);
     for line in std::io::stdin().lock().lines() {
         let Ok(msg) = serde_json::from_str::<Value>(&line.unwrap()) else { continue };
         let Some(id) = msg.get("id") else { continue };
@@ -250,7 +261,8 @@ fn serve() {
                 "serverInfo": {"name": "shop", "version": "1"}})
             }
             Some("tools/list") => json!({"tools": tools}),
-            Some("tools/call") => match call(p["name"].as_str().unwrap_or_default(), &p["arguments"]) {
+            Some("tools/call") => match answer(hard, p["name"].as_str().unwrap_or_default(), &p["arguments"])
+            {
                 Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
                 Err(text) => json!({"content": [{"type": "text", "text": text}], "isError": true}),
             },
@@ -259,6 +271,11 @@ fn serve() {
         println!("{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
         std::io::stdout().flush().unwrap();
     }
+}
+
+fn answer(hard: bool, name: &str, args: &Value) -> Result<String, String> {
+    let known = if hard { hard::call(name, args) } else { None };
+    known.unwrap_or_else(|| call(name, args))
 }
 
 fn call(name: &str, args: &Value) -> Result<String, String> {
@@ -302,7 +319,7 @@ fn call(name: &str, args: &Value) -> Result<String, String> {
     })
 }
 
-fn tools() -> Vec<Value> {
+fn tools(hard: bool) -> Vec<Value> {
     let tool = |name: &str, about: &str, read: bool, params: Value, required: &[&str]| {
         // Without the last part, Claude Code moves large results to a file.
         json!({"name": name, "description": about, "annotations": {"readOnlyHint": read},
@@ -364,6 +381,9 @@ fn tools() -> Vec<Value> {
             &["page_id"],
         ),
     ];
+    if hard {
+        out = hard::tools(tool);
+    }
     // Tools nobody needs here, with definitions of the usual size.
     for thing in ["invoice", "supplier", "coupon", "shipment", "return", "campaign", "warehouse"] {
         let filter = json!({

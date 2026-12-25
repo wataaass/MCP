@@ -68,13 +68,13 @@ impl Lazy {
     }
 
     /// `None` if this is an ordinary call.
-    pub fn translate(&mut self, tool: &str, arguments: Option<&Json>) -> Option<Action> {
+    pub fn translate(&mut self, tool: &str, arguments: Option<&Json>, reader: &str) -> Option<Action> {
         if self.direct || ![DESCRIBE, CALL_READ, CALL].contains(&tool) {
             return None;
         }
         Some(match tool {
             DESCRIBE => Action::Answer(self.describe(arguments)),
-            _ => self.call(tool, arguments).unwrap_or_else(|why| Action::Answer(Err(why))),
+            _ => self.call(tool, arguments, reader).unwrap_or_else(|why| Action::Answer(Err(why))),
         })
     }
 
@@ -101,14 +101,14 @@ impl Lazy {
         Ok(out.join("\n\n"))
     }
 
-    fn call(&self, through: &str, arguments: Option<&Json>) -> Result<Action, String> {
+    fn call(&self, through: &str, arguments: Option<&Json>, reader: &str) -> Result<Action, String> {
         let get = |key: &str| arguments.and_then(|a| a.get(key));
         let name = get("name").and_then(Json::as_str).ok_or("missing required argument: name")?;
         if let Some(tool) = self.find(name) {
             if through == CALL_READ && !is_read_only(tool) {
                 return Err(format!("the server does not mark {name:?} as read-only; use {CALL} for it"));
             }
-        } else if through == CALL_READ {
+        } else if through == CALL_READ && name != reader {
             return Err(unknown(name));
         }
         let arguments = match get("arguments") {

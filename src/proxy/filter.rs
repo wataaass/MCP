@@ -126,8 +126,11 @@ impl Filter {
                 if tool == self.reader {
                     return id.map_or(FromClient::Drop, |id| FromClient::Reply(self.read(id.get(), &params)));
                 }
-                let action =
-                    if self.config.lazy { self.lazy.translate(&tool, params.get("arguments")) } else { None };
+                let action = if self.config.lazy {
+                    self.lazy.translate(&tool, params.get("arguments"), self.reader)
+                } else {
+                    None
+                };
                 let translated = action.is_some();
                 match action {
                     Some(Action::Answer(answer)) => {
@@ -137,6 +140,12 @@ impl Filter {
                     }
                     Some(Action::Call(name, arguments)) => {
                         retarget(&mut params, &name, arguments);
+                        if name == self.reader {
+                            // Meant to be called directly, but it is clear what is wanted.
+                            return id.map_or(FromClient::Drop, |id| {
+                                FromClient::Reply(self.read(id.get(), &params))
+                            });
+                        }
                         tool = name;
                     }
                     None => {}
@@ -746,6 +755,9 @@ mod tests {
         let line = sent(through(&mut f, "call_read_tool", r#"{"name":"get","arguments":{"n":1.50}}"#));
         let want = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"_meta":{"k":1.0},"name":"get","arguments":{"n":1.50}}}"#;
         assert_eq!(line, want);
+        // `read_result` is not a tool of the server, but models try.
+        let read = r#"{"name":"read_result","arguments":{"id":"zz"}}"#;
+        assert!(matches!(through(&mut f, "call_read_tool", read), FromClient::Reply(r) if r.contains("zz")));
         // Arguments as text, and none at all.
         let line = sent(through(&mut f, "call_tool", r#"{"name":"create","arguments":"{\"a\":1}"}"#));
         assert!(line.contains(r#""name":"create","arguments":{"a":1}"#), "{line}");
