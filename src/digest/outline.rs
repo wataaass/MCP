@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use crate::json::Json;
 use crate::path::join;
-use crate::table::{Cell, Rows, cut};
+use crate::table::{Cell, Columns, Rows, cut};
 use crate::tokens;
 
 pub fn outline(root: &Json, base: &str, budget: usize) -> String {
@@ -47,8 +47,12 @@ fn describe<'a>(path: &str, v: &'a Json, queue: &mut VecDeque<(String, &'a Json)
     }
     match v {
         Json::Obj(m) => {
+            let kinds = kinds(m);
             let mut parts = Vec::new();
             for (k, v) in m {
+                if kinds.iter().any(|kind| kind.iter().any(|(name, _)| name == k)) {
+                    continue;
+                }
                 parts.push(match v {
                     Json::Obj(m) if !m.is_empty() => format!("{k}: {{{} keys}}", m.len()),
                     Json::Arr(a) if !a.is_empty() => format!("{k}: [{} items]", a.len()),
@@ -60,7 +64,18 @@ fn describe<'a>(path: &str, v: &'a Json, queue: &mut VecDeque<(String, &'a Json)
                 });
                 queue.push_back((join(path, k), v));
             }
-            format!("{path}: {}", cut(&parts.join("; "), 1500))
+            let mut s = format!("{path}: {}", cut(&parts.join("; "), 1500));
+            if !kinds.is_empty() {
+                let total: usize = kinds.iter().map(Vec::len).sum();
+                let gap = if parts.is_empty() { "" } else { "; " };
+                let plural = if kinds.len() == 1 { "" } else { "s" };
+                s += &format!("{gap}{total} objects of {} kind{plural}", kinds.len());
+            }
+            for kind in kinds {
+                queue.push_back((join(path, &kind[0].0), kind[0].1));
+                s += &describe_kind(kind);
+            }
+            s
         }
         Json::Str(s) => {
             let start = Cell::One(v).render(100);
@@ -68,4 +83,42 @@ fn describe<'a>(path: &str, v: &'a Json, queue: &mut VecDeque<(String, &'a Json)
         }
         v => format!("{path}: {}", v.to_text()),
     }
+}
+
+/// Sorts the objects in a large object by which fields they have. Empty if that says little.
+fn kinds(m: &[(String, Json)]) -> Vec<Vec<(String, &Json)>> {
+    let mut kinds: Vec<Vec<(String, &Json)>> = Vec::new();
+    let mut total = 0;
+    for (name, v) in m {
+        let Json::Obj(fields) = v else { continue };
+        if fields.is_empty() {
+            continue;
+        }
+        total += 1;
+        let alike = |kind: &[(String, &Json)]| {
+            let Json::Obj(first) = kind[0].1 else { return false };
+            let shared = fields.iter().filter(|(k, _)| kind[0].1.get(k).is_some()).count();
+            shared * 2 >= fields.len().max(first.len())
+        };
+        match kinds.iter().position(|kind| alike(kind)) {
+            Some(i) => kinds[i].push((name.clone(), v)),
+            None if kinds.len() == 6 => return Vec::new(),
+            None => kinds.push(vec![(name.clone(), v)]),
+        }
+    }
+    if total >= 8 && kinds.len() * 3 <= total { kinds } else { Vec::new() }
+}
+
+fn describe_kind(items: Vec<(String, &Json)>) -> String {
+    let names: Vec<&str> = items.iter().map(|(n, _)| n.as_str()).collect();
+    let mut s = format!("\n- {} like {}: {}", names.len(), names[0], cut(&names.join(", "), 200));
+    let rows = Rows { items, keyed: true };
+    let cols = Columns::of(&rows);
+    let fields: Vec<&str> = cols.names.iter().map(String::as_str).filter(|n| !n.contains("[*]")).collect();
+    s += &format!("\n  fields: {}", cut(&fields.join(", "), 400));
+    let rare = cols.rare(&rows, &[]);
+    if !rare.is_empty() {
+        s += &format!("\n  rare fields: {}", rare.join("; "));
+    }
+    s
 }

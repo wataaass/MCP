@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 
 use super::lazy::{self, Action, Lazy};
 use crate::config::Config;
-use crate::digest::{self, Hint, digest};
+use crate::digest::{Hint, digest};
 use crate::json::Json;
 use crate::read_result::{self, Args};
 use crate::stats::Event;
@@ -25,8 +25,6 @@ const READER: &str = "read_result";
 /// Used instead if the server already has a tool called `read_result`.
 const READER_ALT: &str = "resultlens_read_result";
 
-/// Documents are often needed whole, so they are left alone up to this many times the threshold.
-const TEXT_FACTOR: f64 = 2.5;
 /// A digest larger than this share of the original is not worth an extra call.
 const MAX_RATIO: f64 = 0.6;
 /// Text next to a structured value stays if it has at most this many tokens.
@@ -126,8 +124,11 @@ impl Filter {
                 if tool == self.reader {
                     return id.map_or(FromClient::Drop, |id| FromClient::Reply(self.read(id.get(), &params)));
                 }
-                let action =
-                    if self.config.lazy { self.lazy.translate(&tool, params.get("arguments")) } else { None };
+                let action = if self.config.lazy {
+                    self.lazy.translate(&tool, params.get("arguments"), self.reader)
+                } else {
+                    None
+                };
                 let translated = action.is_some();
                 match action {
                     Some(Action::Answer(answer)) => {
@@ -137,6 +138,12 @@ impl Filter {
                     }
                     Some(Action::Call(name, arguments)) => {
                         retarget(&mut params, &name, arguments);
+                        if name == self.reader {
+                            // Meant to be called directly, but it is clear what is wanted.
+                            return id.map_or(FromClient::Drop, |id| {
+                                FromClient::Reply(self.read(id.get(), &params))
+                            });
+                        }
                         tool = name;
                     }
                     None => {}
@@ -366,14 +373,12 @@ impl Filter {
         }
         let parsed = Json::parse(text).filter(|v| !v.is_scalar());
         let compact = parsed.as_ref().map(Json::to_text);
-        let is_text = parsed.as_ref().is_none_or(|v| digest::dominant_text(v).is_some());
-        let limit = if is_text { (threshold as f64 * TEXT_FACTOR) as usize } else { threshold };
 
         // Dropping indentation alone may be enough, and loses nothing.
         let shorter = compact.filter(|c| c.len() < text.len());
         let best = shorter.as_deref().unwrap_or(text);
         let total = tokens::count(best);
-        if total <= limit {
+        if total <= threshold {
             return shorter;
         }
         let root = parsed.unwrap_or_else(|| Json::str(text));
@@ -537,10 +542,10 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_gets_a_higher_limit() {
+    fn plain_text_is_condensed_above_the_threshold() {
         let mut f = filter(1000);
         let text = |n: usize| (0..n).map(|i| format!("line number {i}\n")).collect::<String>();
-        assert!(call(&mut f, "t", &block(&text(400))).is_none());
+        assert!(call(&mut f, "t", &block(&text(150))).is_none());
         assert!(call(&mut f, "t", &block(&text(4000))).unwrap().contains("text, 4000 lines"));
     }
 
@@ -746,6 +751,9 @@ mod tests {
         let line = sent(through(&mut f, "call_read_tool", r#"{"name":"get","arguments":{"n":1.50}}"#));
         let want = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"_meta":{"k":1.0},"name":"get","arguments":{"n":1.50}}}"#;
         assert_eq!(line, want);
+        // `read_result` is not a tool of the server, but models try.
+        let read = r#"{"name":"read_result","arguments":{"id":"zz"}}"#;
+        assert!(matches!(through(&mut f, "call_read_tool", read), FromClient::Reply(r) if r.contains("zz")));
         // Arguments as text, and none at all.
         let line = sent(through(&mut f, "call_tool", r#"{"name":"create","arguments":"{\"a\":1}"}"#));
         assert!(line.contains(r#""name":"create","arguments":{"a":1}"#), "{line}");

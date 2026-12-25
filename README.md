@@ -72,15 +72,17 @@ Remote servers (Streamable HTTP): give the URL, and the **name** of an environme
 
 ## What it does
 
-Results above about 4,000 tokens become a short digest. The proxy adds one tool, `read_result`, with which the model fetches the rows, fields or passages it still needs.
+Results above about 10,000 tokens become a short digest. The proxy adds one tool, `read_result`, with which the model fetches the rows, fields or passages it still needs.
 
 - Full results stay in memory only, for up to an hour and about 64 MB in total. Nothing is written to disk.
 - Errors, images and small results are passed on as they are.
 
 It pays off when the model needs part of a large result, and costs more when it needs all of it.
 
-- **With a real model:** Claude Haiku answered 10 questions about a made-up shop, 3 times each. It got all of them right with and without the proxy, and read 26% fewer tokens with it. In 4 of the 10 questions it read more, up to twice as much. See the [results](docs/AGENT.md) (in Japanese).
-- **Scripted:** reading part of a list took 82–98% fewer tokens. Reading everything took 10–22% more tokens, and by our estimate more than twice the cost, because of the extra round trips. See the [benchmark](docs/BENCHMARK.md) (in Japanese).
+- **With a real model:** Claude Haiku answered 10 questions about a made-up shop, 3 times each. It got all of them right with and without the proxy, and read 37% fewer tokens with it. In 2 of the 10 questions it read about 4% more, because the model also gets the definition of `read_result` each time.
+- **Harder questions:** with 10 questions made to be hard for summaries, it also got all of them right, 30 of 30 with and without the proxy. But it read 14% more tokens with it: results of 4,000 to 13,000 tokens that are needed as a whole cost extra round trips. With `--lazy` (see below) it read 32% less. See the [results](docs/AGENT.md) (in Japanese).
+- These two tests ran with a threshold of 4,000 tokens. We have raised it to 10,000 since, to avoid those extra round trips, and not measured again yet.
+- **Scripted:** reading part of a result took 82–98% fewer tokens. Reading everything took 10–22% more tokens, and by our estimate more than twice the cost, because of the extra round trips. See the [benchmark](docs/BENCHMARK.md) (in Japanese).
 
 Both compare with a client that passes everything to the model. Clients such as Claude Code move very large results to a file by themselves, so expect less there.
 
@@ -111,7 +113,7 @@ Only the time, server name, tool name and token counts are recorded, on your com
 Optional, in `~/.config/resultlens/config.toml` (Windows: `%APPDATA%\resultlens\config.toml`). They apply to all servers. A mistake in the file stops the proxy from starting.
 
 ```toml
-threshold_tokens = 4000            # condense results above this
+threshold_tokens = 10000           # condense results above this
 lazy = false                       # true: same as --lazy, for all servers and clients
 
 [policy]

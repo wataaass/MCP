@@ -157,13 +157,23 @@ const TAIL: &str = "
 - 比べる相手は「出力をそのまま受け取る場合」。大きな出力をファイルに退避するクライアントでは、差は小さくなる。
 ";
 
+/// Like the answer of a web search.
+fn search(n: usize) -> Value {
+    let mut r = Rng(9);
+    let hit = |i: usize, r: &mut Rng| {
+        json!({"title": r.words(5), "url": format!("https://docs.example.com/guide/{i}"),
+            "score": 1.0 - i as f64 / 100.0, "content": r.words(900)})
+    };
+    json!({"query": "retry", "results": (0..n).map(|i| hit(i, &mut r)).collect::<Vec<_>>()})
+}
+
 fn cases() -> Vec<Case> {
     let list = issues(30);
     let items = list["items"].as_array().unwrap();
     let get = |i: usize, p: &str| items[i].pointer(p).unwrap().as_str().unwrap().to_owned();
     let table = orders(400);
     let page = blocks(60);
-    let config = settings();
+    let config = settings(240);
     let source = |n| {
         let mut r = Rng(6);
         (0..n)
@@ -177,6 +187,8 @@ fn cases() -> Vec<Case> {
         (0..30).filter(|&i| !items[i]["assignee"].is_null()).map(|i| get(i, "/assignee/login")).collect();
     let amounts: Vec<String> =
         table["rows"].as_array().unwrap().iter().map(|r| format!("|{}", r["amount"])).collect();
+    let found = search(12);
+    let hits = found["results"].as_array().unwrap();
     let texts: Vec<String> = page["results"]
         .as_array()
         .unwrap()
@@ -230,10 +242,28 @@ fn cases() -> Vec<Case> {
             name: "文書のブロック 60件",
             need: "全文",
             data: page.to_string(),
-            reads: vec![Read::All(
-                json!({"path": "$.results", "fields": ["heading_2.rich_text[*].plain_text", "paragraph.rich_text[*].plain_text"]}),
-            )],
+            reads: vec![],
             facts: texts,
+        },
+        Case {
+            name: "検索結果 12件",
+            need: "題名・URL・本文の冒頭",
+            data: found.to_string(),
+            reads: vec![],
+            facts: hits
+                .iter()
+                .flat_map(|h| {
+                    let text = |k: &str| h[k].as_str().unwrap().to_owned();
+                    [text("title"), text("url"), text("content")[..200].to_owned()]
+                })
+                .collect(),
+        },
+        Case {
+            name: "検索結果 12件",
+            need: "1件の本文",
+            data: found.to_string(),
+            reads: vec![Read::All(json!({"path": "$.results[3].content"}))],
+            facts: vec![hits[3]["content"].as_str().unwrap()[..500].to_owned()],
         },
         Case {
             name: "ログ 3000行",
@@ -246,8 +276,15 @@ fn cases() -> Vec<Case> {
             name: "不規則な設定 JSON",
             need: "1つの設定値",
             data: config.to_string(),
-            reads: vec![Read::One(json!({"search": "PAYMENT_TIMEOUT"}))],
-            facts: vec!["45s".into()],
+            reads: vec![],
+            facts: vec!["PAYMENT_TIMEOUT=45s in svc31".into()],
+        },
+        Case {
+            name: "不規則な設定 JSON",
+            need: "1つのサービスの全項目",
+            data: config.to_string(),
+            reads: vec![Read::One(json!({"path": "$.services.svc77"}))],
+            facts: vec![config["services"]["svc77"]["notes"].as_str().unwrap().to_owned()],
         },
         Case {
             name: "ソースコード 250行",

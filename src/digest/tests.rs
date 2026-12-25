@@ -63,3 +63,47 @@ fn text_shows_both_ends_and_errors() {
         assert!(out.contains(want), "{want}\n{out}");
     }
 }
+
+#[test]
+fn rows_show_their_text_and_link() {
+    let id = |i: usize| format!("1b4e28ba-2fa1-11d2-883f-0016d3cca4{i:02}");
+    let words = "some words that say what this one is about, ".repeat(20);
+    let hits: Vec<String> = (0..10)
+        .map(|i| {
+            format!(
+                r#"{{"id":"{}","node_id":"C_kwDOWgQT{i}doAKDFkZDI","url":"https://e.com/{i}","text":"{i} {words}"}}"#,
+                id(i)
+            )
+        })
+        .collect();
+    let out = run(&Json::parse(&format!("[{}]", hits.join(","))).unwrap());
+    let row = out.lines().find(|l| l.starts_with("3|")).unwrap();
+    assert!(out.contains("\n#|id|url|text\n") && row.len() > 250, "{out}");
+
+    // Too many rows for the ids, which say nothing.
+    let blocks: Vec<String> = (0..60)
+        .map(|i| {
+            let kind = if i % 9 == 0 { "heading" } else { "paragraph" };
+            let text = format!(r#"{{"parts":[{{"plain_text":"Text number {i} of the page"}}]}}"#);
+            format!(r#"{{"id":"{}","type":"{kind}","{kind}":{text}}}"#, id(i))
+        })
+        .collect();
+    let out = run(&Json::parse(&format!("[{}]", blocks.join(","))).unwrap());
+    let want = "\n#|type|*.parts[*].plain_text\n0|heading|[Text number 0 of the page]\n";
+    assert!(out.contains(want) && out.contains("All rows shown."), "{out}");
+}
+
+#[test]
+fn settings_are_sorted_by_kind_and_show_what_is_odd() {
+    let service = |i: usize| match i {
+        17 => r#""s17":{"image":"i","env":{"POOL":1,"TIMEOUT":"45s"}}"#.to_owned(),
+        i if i % 2 == 0 => format!(r#""s{i}":{{"extends":"base","replace":{{"image":"x{i}"}}}}"#),
+        i => format!(r#""s{i}":{{"image":"i{i}","env":{{"POOL":{i}}}}}"#),
+    };
+    let all: Vec<String> = (0..200).map(service).collect();
+    let out = run(&Json::parse(&format!(r#"{{"version":3,"services":{{{}}}}}"#, all.join(","))).unwrap());
+    for want in ["200 objects of 2 kinds", "- 100 like s0: s0, s2, ", "rare fields: env.TIMEOUT=45s in s17"] {
+        assert!(out.contains(want), "{want}\n{out}");
+    }
+    assert!(tokens::count(&out) < 700, "{out}");
+}

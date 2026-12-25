@@ -13,7 +13,7 @@ const MAX_BUDGET: usize = 16_000;
 /// A single table cell never takes more characters than this.
 const CELL_MAX: usize = 2000;
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Args {
     pub id: String,
     pub path: String,
@@ -87,18 +87,18 @@ impl Args {
 /// Answers a call on the stored value `root`, of which `already` tokens have been read before.
 pub fn read(root: &Json, args: &Args, hint: &Hint, already: usize) -> Result<String, String> {
     let budget = if args.offset > 0 { already.clamp(BUDGET, MAX_BUDGET) } else { BUDGET };
+    if let Some(args) = elsewhere(root, args) {
+        return read(root, &args, hint, already);
+    }
     let segs = path::parse(&args.path)?;
     let found = path::select(root, &segs).map_err(|m| missing(&args.path, &m))?;
-    let collected;
-    let wild = segs.contains(&path::Seg::Wild);
-    let target = if wild {
-        collected = Json::Arr(found.into_iter().cloned().collect());
-        &collected
-    } else {
-        found[0]
-    };
     let path = if args.path.trim().is_empty() { "$" } else { args.path.trim() };
     let page = Page { args, hint, path, budget };
+    if segs.contains(&path::Seg::Wild) {
+        // Named, so that it is clear whose value each one is.
+        return page.rows(&Rows { items: path::select_named(root, &segs), keyed: false }, true);
+    }
+    let target = found[0];
 
     match target {
         Json::Str(s) => {
@@ -108,13 +108,15 @@ pub fn read(root: &Json, args: &Args, hint: &Hint, already: usize) -> Result<Str
         }
         v if Rows::of(v).is_some() => {
             let rows = Rows::of(v).expect("checked");
-            page.rows(&rows, wild)
+            page.rows(&rows, false)
         }
         Json::Obj(_) if args.search.is_some() => {
             let mut leaves = Vec::new();
             collect_leaves(target, path, &mut leaves);
-            let show = |i: usize| format!("{} = {}", leaves[i].0, Cell::One(leaves[i].1).render(200));
-            let rows = page.filter(leaves.len(), show);
+            let whole = |i: usize| format!("{} = {}", leaves[i].0, Cell::One(leaves[i].1).render(usize::MAX));
+            let query = args.search.as_deref().unwrap_or_default();
+            let show = |i: usize| excerpt(&whole(i), query);
+            let rows = page.filter(leaves.len(), whole);
             Ok(page.write("values", leaves.len(), &rows, String::new(), show))
         }
         Json::Obj(_) if !args.fields.is_empty() => {
@@ -140,6 +142,10 @@ pub fn read(root: &Json, args: &Args, hint: &Hint, already: usize) -> Result<Str
                 full
             })
         }
+        // The model has seen an outline already and now asks for the contents.
+        Json::Obj(m) if path != "$" && m.len() > 1 && tokens::exceeds(&target.to_text(), BUDGET) => {
+            page.rows(&Rows { items: m.iter().map(|(k, v)| (k.clone(), v)).collect(), keyed: true }, false)
+        }
         v => {
             let full = v.to_text();
             Ok(if tokens::exceeds(&full, BUDGET) {
@@ -149,6 +155,65 @@ pub fn read(root: &Json, args: &Args, hint: &Hint, already: usize) -> Result<Str
             })
         }
     }
+}
+
+/// What was meant, if the arguments fit something else better: a path such as `$.items[4:12]`, or
+/// fields of the rows without the path of the rows.
+fn elsewhere(root: &Json, args: &Args) -> Option<Args> {
+    let path = args.path.trim();
+    if let Some((rows, range)) = path.strip_suffix(']').and_then(|p| p.rsplit_once('['))
+        && let Some((from, to)) = range.split_once(':')
+        && args.search.is_none()
+    {
+        let number =
+            |s: &str, default| if s.trim().is_empty() { Some(default) } else { s.trim().parse().ok() };
+        let (from, to): (usize, usize) = (number(from, 0)?, number(to, usize::MAX)?);
+        let left = to.checked_sub(from)?.checked_sub(args.offset).filter(|n| *n > 0)?;
+        let limit = args.limit.unwrap_or(usize::MAX).min(left);
+        return Some(Args {
+            path: rows.to_owned(),
+            offset: from.saturating_add(args.offset),
+            limit: (limit < usize::MAX).then_some(limit),
+            ..args.clone()
+        });
+    }
+    if !["", "$"].contains(&path) || args.fields.is_empty() || !matches!(root, Json::Obj(_)) {
+        return None;
+    }
+    let known = |v: &Json| args.fields.iter().all(|f| lookup(v, f).is_ok_and(|c| c != Cell::Missing));
+    let (path, rows) = crate::digest::main_rows(root).filter(|(path, _)| path != "$" && !known(root))?;
+    Rows::of(rows)?.items.iter().any(|(_, row)| known(row)).then(|| Args { path, ..args.clone() })
+}
+
+/// A long value cut down to what surrounds the first few matches.
+fn excerpt(text: &str, query: &str) -> String {
+    const MAX: usize = 300;
+    const AROUND: usize = 100;
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= MAX {
+        return text.to_owned();
+    }
+    let lower = |c: &char| c.to_lowercase().next().unwrap_or(*c);
+    let (hay, query): (Vec<char>, Vec<char>) =
+        (chars.iter().map(lower).collect(), query.chars().map(|c| lower(&c)).collect());
+    // The start holds the path of the value.
+    let mut parts = vec![(0, 60)];
+    let mut found = 0;
+    for (at, _) in hay.windows(query.len().max(1)).enumerate().filter(|(_, w)| **w == query[..]) {
+        found += 1;
+        let (from, to) = (at.saturating_sub(AROUND), (at + query.len() + AROUND).min(chars.len()));
+        let last = parts.last_mut().expect("starts with one");
+        if from <= last.1 {
+            last.1 = last.1.max(to);
+        } else if parts.len() <= 3 {
+            parts.push((from, to));
+        }
+    }
+    let mut out: Vec<String> = parts.iter().map(|&(from, to)| chars[from..to].iter().collect()).collect();
+    if parts.last().is_some_and(|p| p.1 < chars.len()) {
+        out.push(String::new());
+    }
+    format!("{} ({found} matches in {} characters)", out.join("…"), chars.len())
 }
 
 struct Page<'a> {
@@ -396,8 +461,53 @@ mod tests {
         assert_eq!(ask(&t, r#"{"id":"r1","path":"$.items[-1].id"}"#).unwrap(), "29");
         let r = ask(&t, r#"{"id":"r1","path":"$.items[*].name","offset":28}"#).unwrap();
         assert!(r.contains("matches 28-29 of 30") && r.contains("29: \"Item 29\""), "{r}");
+        // It must be clear whose value a match is.
+        let v =
+            Json::parse(r#"{"s":{"a":{"env":{"X":1}},"b":{"env":{}},"c.d":{"env":{"X":[5,6]}}}}"#).unwrap();
+        let r = ask(&v, r#"{"id":"r1","path":"$.s[*].env.X"}"#).unwrap();
+        assert!(r.contains("\na: 1\nc.d: [5,6]\n"), "{r}");
+        let r = ask(&v, r#"{"id":"r1","path":"$.s[*].env.X[*]"}"#).unwrap();
+        assert!(r.contains("\nc.d.0: 5\nc.d.1: 6\n"), "{r}");
         let r = ask(&t, r#"{"id":"r1","path":"$.items","offset":99}"#).unwrap();
         assert!(r.contains("none of 30"), "{r}");
+    }
+
+    #[test]
+    fn search_looks_at_whole_values() {
+        let long = format!("{}The limit is 250 MB. {}", "Some words. ".repeat(90), "More words. ".repeat(90));
+        let v =
+            Json::parse(&format!(r#"{{"q":"x","pages":[{{"title":"A","text":"{long}"}},{{"title":"B"}}]}}"#));
+        let r = ask(&v.unwrap(), r#"{"id":"r1","search":"250 mb"}"#).unwrap();
+        assert!(r.contains("values 0-0 of 1") && r.contains("$.pages[0].text = "), "{r}");
+        assert!(r.contains("…") && r.contains("The limit is 250 MB. More") && r.len() < 600, "{r}");
+    }
+
+    #[test]
+    fn understands_what_was_meant() {
+        let t = table(30);
+        let rows = ask(&t, r#"{"id":"r1","path":"$.items","fields":["name"]}"#).unwrap();
+        assert_eq!(ask(&t, r#"{"id":"r1","fields":["name"]}"#).unwrap(), rows);
+        let some = ask(&t, r#"{"id":"r1","path":"$.items","fields":["id"],"offset":4,"limit":3}"#).unwrap();
+        assert_eq!(ask(&t, r#"{"id":"r1","path":"$.items[4:7]","fields":["id"]}"#).unwrap(), some);
+        assert!(some.contains("\n4|4\n5|5\n6|6\n"), "{some}");
+        assert!(ask(&t, r#"{"id":"r1","path":"$.items[28:]"}"#).unwrap().contains("rows 28-29 of 30"));
+        assert!(ask(&t, r#"{"id":"r1","path":"$.items[-2:]"}"#).unwrap_err().contains("[N], [*]"));
+        assert!(ask(&t, r#"{"id":"r1","fields":["nam"]}"#).unwrap_err().contains("Available keys"));
+    }
+
+    #[test]
+    fn a_large_object_can_be_read_page_by_page() {
+        let service = |i: usize| match i % 2 {
+            0 => format!(r#""s{i}":{{"image":"image number {i}","ports":[{i}]}}"#),
+            _ => format!(r#""s{i}":{{"extends":"base number {i}"}}"#),
+        };
+        let all: Vec<String> = (0..400).map(service).collect();
+        let v = Json::parse(&format!(r#"{{"services":{{{}}}}}"#, all.join(","))).unwrap();
+        let pages = follow(&v, r#"{"id":"r1","path":"$.services"}"#);
+        for i in 0..400 {
+            let row = format!("\ns{i}: {{");
+            assert_eq!(pages.iter().filter(|p| p.contains(&row)).count(), 1, "s{i}");
+        }
     }
 
     #[test]

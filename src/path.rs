@@ -102,6 +102,27 @@ pub fn select<'a>(root: &'a Json, segs: &[Seg]) -> Result<Vec<&'a Json>, Missing
     Ok(cur)
 }
 
+/// Like `select` for paths with `[*]`: every value, named by what the wildcards stood for.
+pub fn select_named<'a>(root: &'a Json, segs: &[Seg]) -> Vec<(String, &'a Json)> {
+    let mut cur = vec![(String::new(), root)];
+    for seg in segs {
+        let mut next = Vec::new();
+        for (name, v) in cur {
+            let name = |part: &str| if name.is_empty() { part.to_owned() } else { format!("{name}.{part}") };
+            match (v, seg) {
+                (Json::Arr(a), Seg::Wild) => {
+                    next.extend(a.iter().enumerate().map(|(i, v)| (name(&i.to_string()), v)));
+                }
+                (Json::Obj(m), Seg::Wild) => next.extend(m.iter().map(|(k, v)| (name(k), v))),
+                _ => next
+                    .extend(step(v, seg).into_iter().map(|v| (name("").trim_end_matches('.').to_owned(), v))),
+            }
+        }
+        cur = next;
+    }
+    cur
+}
+
 fn step<'a>(v: &'a Json, seg: &Seg) -> Vec<&'a Json> {
     match (v, seg) {
         (Json::Obj(_), Seg::Key(k)) => v.get(k).into_iter().collect(),

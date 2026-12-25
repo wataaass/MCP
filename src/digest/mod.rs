@@ -89,7 +89,7 @@ fn longest<'a>(v: &'a Json, path: &str, best: &mut (String, &'a str)) {
 
 /// The largest list of three or more similar items, looking only through objects and
 /// one-element arrays so that its path stays simple.
-fn main_rows(root: &Json) -> Option<(String, &Json)> {
+pub fn main_rows(root: &Json) -> Option<(String, &Json)> {
     let mut best: Option<(String, &Json, usize)> = None;
     let mut stack = vec![("$".to_owned(), root)];
     while let Some((path, v)) = stack.pop() {
