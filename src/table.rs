@@ -32,13 +32,10 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// An object used as a dictionary: many object values that share their first key.
+/// An object used as a dictionary: many object values that share a key.
 fn is_map(m: &[(String, Json)]) -> bool {
-    let first = |v: &Json| match v {
-        Json::Obj(o) => o.first().map(|(k, _)| k.clone()),
-        _ => None,
-    };
-    m.len() >= 5 && first(&m[0].1).is_some_and(|k| m.iter().all(|(_, v)| v.get(&k).is_some()))
+    let Some((_, Json::Obj(first))) = m.first() else { return false };
+    m.len() >= 5 && first.iter().any(|(k, _)| m.iter().all(|(_, v)| v.get(k).is_some()))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +121,60 @@ impl<'a> Columns<'a> {
         }
         out
     }
+
+    /// Joins columns that differ only in their first name and never share a row, such as
+    /// `heading.text` and `paragraph.text`, into one more column `*.text`.
+    pub fn join_variants(&mut self) {
+        let mut tails: Vec<(&str, Vec<usize>)> = Vec::new();
+        for (c, name) in self.names.iter().enumerate() {
+            let Some((head, tail)) = name.split_once('.') else { continue };
+            if head.contains('[') {
+                continue;
+            }
+            match tails.iter_mut().find(|t| t.0 == tail) {
+                Some(t) => t.1.push(c),
+                None => tails.push((tail, vec![c])),
+            }
+        }
+        let mut new = Vec::new();
+        for (tail, group) in tails.iter().filter(|t| t.1.len() > 1) {
+            let rows = self.cells[0].len();
+            let filled = |r: usize| -> Vec<&Cell<'a>> {
+                group.iter().map(|&c| &self.cells[c][r]).filter(|c| !c.is_blank()).collect()
+            };
+            if (0..rows).all(|r| filled(r).len() < 2) {
+                let cells =
+                    (0..rows).map(|r| filled(r).first().map_or(Cell::Missing, |&c| c.clone())).collect();
+                new.push((format!("*.{tail}"), cells));
+            }
+        }
+        for (name, cells) in new {
+            self.names.push(name);
+            self.cells.push(cells);
+        }
+    }
+
+    /// Fields that only one or two of many rows have, with their values. A reader would not
+    /// expect them, and could not find them in a cut summary.
+    pub fn rare(&self, rows: &Rows, skip: &[usize]) -> Vec<String> {
+        if rows.items.len() < 8 {
+            return Vec::new();
+        }
+        let columns = (0..self.names.len()).filter(|c| !skip.contains(c));
+        let rare = columns.filter_map(|c| {
+            let mut filled = self.cells[c].iter().enumerate().filter(|(_, cell)| !cell.is_blank());
+            let (first, second) = (filled.next()?, filled.next());
+            let one = |(r, cell): (usize, &Cell)| format!("{} in {}", cell.render(60), rows.items[r].0);
+            let scalar = matches!(first.1, Cell::One(v) if v.is_scalar());
+            (scalar && filled.next().is_none()).then(|| {
+                let second = second.map(|s| format!(", {}", one(s))).unwrap_or_default();
+                format!("{}={}{second}", self.names[c], one(first))
+            })
+        });
+        let rare: Vec<String> = rare.take(9).collect();
+        // With this many, being rare is nothing special.
+        if rare.len() > 8 { Vec::new() } else { rare }
+    }
 }
 
 fn flatten<'a>(v: &'a Json, name: String, emit: &mut impl FnMut(String, Cell<'a>)) {
@@ -177,9 +228,27 @@ mod tests {
     }
 
     #[test]
+    fn variants_are_joined_and_rare_fields_found() {
+        let row = |i: usize| match i {
+            7 => r#"{"type":"b","b":{"text":"t7"},"odd":{"flag":"on"}}"#.to_owned(),
+            i => format!(r#"{{"type":"a","a":{{"text":"t{i}"}},"by":{{"id":1}},"to":{{"id":2}}}}"#),
+        };
+        let v = Json::parse(&format!("[{}]", (0..9).map(row).collect::<Vec<_>>().join(","))).unwrap();
+        let rows = Rows::of(&v).unwrap();
+        let mut cols = Columns::of(&rows);
+        assert_eq!(cols.rare(&rows, &[]), ["b.text=t7 in 7", "odd.flag=on in 7"]);
+        cols.join_variants();
+        assert_eq!(cols.names[5..], ["odd.flag", "*.text"][..], "{:?}", cols.names);
+        for (r, (_, row)) in rows.items.iter().enumerate() {
+            assert_eq!(cols.cells[6][r].render(9), format!("t{r}"));
+            assert_eq!(lookup(row, "*.text").unwrap().render(9), format!("[t{r}]"));
+        }
+    }
+
+    #[test]
     fn dictionaries_become_rows() {
-        let v =
-            Json::parse(r#"{"1.0":{"v":1},"1.1":{"v":2},"1.2":{"v":3},"1.3":{"v":4},"2":{"v":5}}"#).unwrap();
+        let v = Json::parse(r#"{"1.0":{"o":0,"v":1},"1.1":{"v":2},"1.2":{"v":3},"1.3":{"v":4},"2":{"v":5}}"#)
+            .unwrap();
         let rows = Rows::of(&v).unwrap();
         assert!(rows.keyed);
         assert_eq!(rows.row_path("$", "1.0"), "$[\"1.0\"]");

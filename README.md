@@ -79,8 +79,8 @@ Results above about 4,000 tokens become a short digest. The proxy adds one tool,
 
 It pays off when the model needs part of a large result, and costs more when it needs all of it.
 
-- **With a real model:** Claude Haiku answered 10 questions about a made-up shop, 3 times each. It got all of them right with and without the proxy, and read 26% fewer tokens with it. In 4 of the 10 questions it read more, up to twice as much. See the [results](docs/AGENT.md) (in Japanese).
-- **Scripted:** reading part of a list took 82–98% fewer tokens. Reading everything took 10–22% more tokens, and by our estimate more than twice the cost, because of the extra round trips. See the [benchmark](docs/BENCHMARK.md) (in Japanese).
+- **With a real model:** Claude Haiku answered 10 questions about a made-up shop, 3 times each. It got all of them right with and without the proxy, and read 26% fewer tokens with it. In 4 of the 10 questions it read more, up to twice as much. The summaries have changed since then to avoid the two worst cases; we have not measured again yet. See the [results](docs/AGENT.md) (in Japanese).
+- **Scripted:** reading part of a result took 71–98% fewer tokens. Reading everything took 10–22% more tokens, and by our estimate more than twice the cost, because of the extra round trips. See the [benchmark](docs/BENCHMARK.md) (in Japanese).
 
 Both compare with a client that passes everything to the model. Clients such as Claude Code move very large results to a file by themselves, so expect less there.
 
