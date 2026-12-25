@@ -92,16 +92,13 @@ pub fn read(root: &Json, args: &Args, hint: &Hint, already: usize) -> Result<Str
     }
     let segs = path::parse(&args.path)?;
     let found = path::select(root, &segs).map_err(|m| missing(&args.path, &m))?;
-    let collected;
-    let wild = segs.contains(&path::Seg::Wild);
-    let target = if wild {
-        collected = Json::Arr(found.into_iter().cloned().collect());
-        &collected
-    } else {
-        found[0]
-    };
     let path = if args.path.trim().is_empty() { "$" } else { args.path.trim() };
     let page = Page { args, hint, path, budget };
+    if segs.contains(&path::Seg::Wild) {
+        // Named, so that it is clear whose value each one is.
+        return page.rows(&Rows { items: path::select_named(root, &segs), keyed: false }, true);
+    }
+    let target = found[0];
 
     match target {
         Json::Str(s) => {
@@ -111,7 +108,7 @@ pub fn read(root: &Json, args: &Args, hint: &Hint, already: usize) -> Result<Str
         }
         v if Rows::of(v).is_some() => {
             let rows = Rows::of(v).expect("checked");
-            page.rows(&rows, wild)
+            page.rows(&rows, false)
         }
         Json::Obj(_) if args.search.is_some() => {
             let mut leaves = Vec::new();
@@ -464,6 +461,13 @@ mod tests {
         assert_eq!(ask(&t, r#"{"id":"r1","path":"$.items[-1].id"}"#).unwrap(), "29");
         let r = ask(&t, r#"{"id":"r1","path":"$.items[*].name","offset":28}"#).unwrap();
         assert!(r.contains("matches 28-29 of 30") && r.contains("29: \"Item 29\""), "{r}");
+        // It must be clear whose value a match is.
+        let v =
+            Json::parse(r#"{"s":{"a":{"env":{"X":1}},"b":{"env":{}},"c.d":{"env":{"X":[5,6]}}}}"#).unwrap();
+        let r = ask(&v, r#"{"id":"r1","path":"$.s[*].env.X"}"#).unwrap();
+        assert!(r.contains("\na: 1\nc.d: [5,6]\n"), "{r}");
+        let r = ask(&v, r#"{"id":"r1","path":"$.s[*].env.X[*]"}"#).unwrap();
+        assert!(r.contains("\nc.d.0: 5\nc.d.1: 6\n"), "{r}");
         let r = ask(&t, r#"{"id":"r1","path":"$.items","offset":99}"#).unwrap();
         assert!(r.contains("none of 30"), "{r}");
     }
